@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 public/
+.firebase/
 firebase-debug*.log
 data/.lock
 data/.yfinance/
