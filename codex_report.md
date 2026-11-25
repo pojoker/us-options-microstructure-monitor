@@ -1,0 +1,7 @@
+Implemented the standalone dashboard with live refresh, per-indicator provenance, historical replay, What-If sliders, and saved daily calibrations. Run `./start.sh` to launch it on `127.0.0.1:8788`. The [README](/Users/jowang/.gemini/antigravity/scratch/us-options-microstructure-dashboard/README.md) covers setup, and the [delivery report](/Users/jowang/.gemini/antigravity/scratch/us-options-microstructure-dashboard/codex_report.md) lists all created files and verification results.
+
+- **Backfill:** 45 completed trading sessions from September 22 through November 23, 2026, each with all 14 indicators. The November 24 intraday chain was saved separately.
+- **Live verification:** At 10:58:43 ET on November 24, SPX was **7,167.33**, VIX was **28.49**, and the stress score was **67/100, Stage 3**. The Black–Scholes sample covered **2,936 eligible contracts across eight expirations**, with a sample P/C of **0.9784**. Yahoo quotes can be delayed.
+- **Tests:** All **21 unit and HTTP integration tests passed**. Chromium passed at three viewport widths with zero console errors or page overflow. `/api/health`, `/api/dashboard`, and the forced refresh endpoint returned **HTTP 200**.
+
+The original reference HTML was unchanged. The temporary server stopped cleanly, with zero server tracebacks and port `8788` closed.

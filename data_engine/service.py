@@ -1,0 +1,437 @@
+"""Daily observations, live overlays, and the cache-backed dashboard view."""
+import logging
+import math
+import time
+from copy import deepcopy
+from datetime import UTC, date, datetime, time as clock_time, timedelta
+from threading import Event, Lock, Thread
+
+from .options_bs import NOTE as CHAIN_NOTE
+from .options_bs import fetch_chain
+from .scoring import INDICATORS, assess, clamp
+from .sources import CBOE_PCR, ET, SQUEEZE_CSV, PublicSources, provenance, source_status
+from .storage import date_key
+
+QUOTE_TTL = 60
+CHAIN_TTL = 300
+HISTORY_TTL = 1800
+BACKFILL_DAYS = 45
+RATIO_INPUTS = {"vixVxv": ("vix", "vix3m"), "vix9dVix": ("vix9d", "vix"),
+                "vixeqVix": ("vixeq", "vix")}
+CHAIN_FIELDS = {"dealerGamma": "bs_dealer_gamma_b", "spxGex": "bs_notional_gex_b",
+                "netDelta": "bs_net_delta_index"}
+AUX_FIELDS = ("spx", "dix", "vix9d", "vix3m", "vixeq", "live_spx_pcr", "bs_raw",
+              "squeezemetrics_gex", "squeezemetrics_dix", "official_spx_pcr", "spx_return_pct")
+LOG = logging.getLogger(__name__)
+
+
+def now_utc():
+    return datetime.now(UTC)
+
+
+def empty_record(day):
+    return {
+        "date": day, "values": dict.fromkeys(INDICATORS), "aux": dict.fromkeys(AUX_FIELDS),
+        "provenance": {key: provenance("暂无数据", "unavailable", None, "等待公开数据源") for key in INDICATORS},
+        "aux_provenance": {},
+    }
+
+
+def daily_complete(row):
+    return (row.get("finalized")
+            and all(row["values"].get(key) is not None for key in INDICATORS)
+            and all(row["aux"].get(key) is not None for key in (
+                "spx", "dix", "vix9d", "vix3m", "vixeq", "squeezemetrics_gex", "squeezemetrics_dix")))
+
+
+def put(record, key, value, meta):
+    if value is not None:
+        if key in INDICATORS:
+            record["values"][key] = value
+            record["provenance"][key] = dict(meta)
+        else:
+            record["aux"][key] = value
+            record["aux_provenance"][key] = dict(meta)
+
+
+def observation(record, key):
+    if key in INDICATORS:
+        return record["values"].get(key), record["provenance"].get(key)
+    return record["aux"].get(key), record["aux_provenance"].get(key)
+
+
+def ratio(record, output, lhs, rhs):
+    numerator, left = observation(record, lhs)
+    denominator, right = observation(record, rhs)
+    if numerator is None or denominator is None or denominator <= 0 or not left or not right:
+        return
+    a, b = left["as_of"], right["as_of"]
+    if a[:10] != b[:10] or (len(a) > 10) != (len(b) > 10):
+        return
+    if len(a) > 10 and abs(datetime.fromisoformat(a) - datetime.fromisoformat(b)) > timedelta(minutes=20):
+        return
+    cadence = left["cadence"] if left["cadence"] == right["cadence"] else "eod_vendor"
+    put(record, output, numerator / denominator,
+        provenance(f'{left["source"]} ÷ {right["source"]}', cadence, min(a, b),
+                   f'分子 {numerator:g} @ {a}；分母 {denominator:g} @ {b}，时标取较早者。'))
+
+
+def historical_delta(dix, dealer_gamma, spx_return_pct, pc_index, pc_equity):
+    """Inputs are DIX fraction, $B/1%, SPX percentage points, and P/C ratios."""
+    return round(clamp(800 * (dix - .45) + 5 * dealer_gamma + 12 * spx_return_pct
+                       - 45 * (pc_index - 1.15) - 60 * (pc_equity - .65), -150, 150), 2)
+
+
+def public_exposure(record):
+    raw = record["aux"].get("squeezemetrics_gex")
+    if raw is None:
+        return {}
+    day = record["date"]
+    gamma = round(raw / 1e9, 2)
+    meta = record["aux_provenance"]["squeezemetrics_gex"]
+    result = {
+        "dealerGamma": (gamma, {**meta, "note": "原始 GEX ÷ 1e9（$B / 1% SPX）"}),
+        "spxGex": (round(gamma * 10, 1), provenance(
+            "SqueezeMetrics 换算估算", "model_proxy", day,
+            "每 1% Gamma 的 10 倍线性尾部敞口，不含非线性重估。", SQUEEZE_CSV)),
+    }
+    inputs = (record["aux"].get("dix"), gamma, record["aux"].get("spx_return_pct"),
+              record["values"].get("pcIndex"), record["values"].get("pcEquity"))
+    if all(value is not None for value in inputs):
+        result["netDelta"] = (historical_delta(*inputs), provenance(
+            "公开模型估算 (Proxy)", "model_proxy", day,
+            "截断至 ±150：800×(DIX−.45) + 5×Gamma + 12×SPX日涨跌幅(%) "
+            "− 45×(指数P/C−1.15) − 60×(个股P/C−.65)。"
+            "输入来自 SqueezeMetrics、Yahoo Finance 和 CBOE。"))
+    return result
+
+
+def build_daily(series, pcr, dates):
+    spx, _ = series["spx"]
+    spx_dates = sorted(spx)
+    previous = {day: spx[prior] for prior, day in zip(spx_dates, spx_dates[1:])}
+    records = []
+    for day in dates:
+        record = empty_record(day)
+        record["finalized"] = True
+        for key, (rows, meta) in series.items():
+            if key != "squeeze" and day in rows:
+                put(record, key, rows[day], {**meta, "as_of": day})
+        for name, value in pcr.get(day, {}).items():
+            put(record, name, value, provenance("CBOE EOD官方 · Daily Options Market Statistics",
+                                                "eod_official", day, "每日成交量 Put/Call 比", CBOE_PCR.format(day)))
+        squeeze = series["squeeze"][0].get(day, {})
+        gex, dix = squeeze.get("gex"), squeeze.get("dix")
+        squeeze_meta = provenance("SqueezeMetrics · DIX/GEX", "eod_official", day,
+                                  "公开日频序列", SQUEEZE_CSV)
+        put(record, "dix", dix, squeeze_meta)
+        put(record, "squeezemetrics_dix", dix, squeeze_meta)
+        put(record, "squeezemetrics_gex", gex, squeeze_meta)
+        spx_close, _ = observation(record, "spx")
+        if spx_close is not None and day in previous:
+            spx_return = 100 * (spx_close / previous[day] - 1)
+            put(record, "spx_return_pct", spx_return, record["aux_provenance"]["spx"])
+        for key, (value, meta) in public_exposure(record).items():
+            put(record, key, value, meta)
+        for key, (lhs, rhs) in RATIO_INPUTS.items():
+            ratio(record, key, lhs, rhs)
+        records.append(record)
+    return records
+
+
+def apply_chain(record, chain):
+    meta = provenance("Yahoo Finance ^SPX · Black–Scholes", "bs_chain_live", chain["as_of"],
+                      CHAIN_NOTE, "https://finance.yahoo.com/quote/%5ESPX/options/")
+    put(record, "bs_raw", chain, meta)
+    put(record, "live_spx_pcr", chain.get("live_spx_pcr"), meta)
+    for key, raw_key in CHAIN_FIELDS.items():
+        value = chain.get(raw_key)
+        if value is not None and value != 0:
+            put(record, key, value, meta)
+
+
+def merge_daily(old, new):
+    record = deepcopy(old) if old else empty_record(new["date"])
+    record["finalized"] = bool(record.get("finalized") or new.get("finalized"))
+    chain = new["aux"].get("bs_raw")
+    stored_chain = record["aux"].get("bs_raw")
+    for key in (*INDICATORS, *AUX_FIELDS):
+        if key in ("bs_raw", "live_spx_pcr"):
+            continue
+        value, meta = observation(new, key)
+        current, current_meta = observation(record, key)
+        if value is None or not meta or meta["cadence"] == "bs_chain_live":
+            continue
+        if current is not None and current_meta["cadence"] == "eod_official" and meta["cadence"] == "eod_vendor":
+            continue
+        put(record, key, value, meta)
+    if stored_chain and (not chain or stored_chain["as_of"] >= chain["as_of"]):
+        chain = stored_chain
+    if chain:
+        for key in CHAIN_FIELDS:
+            if record["provenance"][key]["cadence"] == "bs_chain_live":
+                record["values"][key] = None
+                record["provenance"][key] = provenance("暂无数据", "unavailable", None, "等待公开数据源")
+        record["aux"]["live_spx_pcr"] = None
+        record["aux_provenance"].pop("live_spx_pcr", None)
+        for key, (value, meta) in public_exposure(record).items():
+            put(record, key, value, meta)
+        apply_chain(record, chain)
+    for key, (lhs, rhs) in RATIO_INPUTS.items():
+        ratio(record, key, lhs, rhs)
+    record["provenance_summary"] = {key: meta["cadence"] for key, meta in record["provenance"].items()}
+    record["has_override"] = False
+    return assess(record)
+
+
+def apply_override(record, overrides):
+    changes = overrides.get(record["date"], {})
+    result = deepcopy(record)
+    for key, value in changes.items():
+        put(result, key, value, provenance("用户手动校准", "manual", record["date"], "已保存的日度覆盖值"))
+    result["has_override"] = bool(changes)
+    result["provenance_summary"] = {key: meta["cadence"] for key, meta in result["provenance"].items()}
+    return assess(result)
+
+
+class DashboardService:
+    def __init__(self, storage, sources=None, chain_fetch=fetch_chain, clock=now_utc):
+        self.storage = storage
+        self.sources = sources if sources is not None else PublicSources(storage)
+        self.chain_fetch = chain_fetch
+        self.clock = clock
+        self.state_lock = Lock()
+        self.locks = {key: Lock() for key in ("quotes", "chain", "history")}
+        self.checked = {}
+        self.cache_times = {}
+        self.health_sources = {}
+        self.quotes = {}
+        self.chain = None
+        self.stop = Event()
+
+    def _checked(self, key, ttl):
+        return time.monotonic() - self.checked.get(key, -math.inf) < ttl
+
+    def _update_status(self, key, updates):
+        with self.state_lock:
+            self.cache_times[key] = self.clock().isoformat()
+            self.health_sources.update(updates)
+
+    def sync_history(self, days=8, scheduled=False, force=True):
+        with self.locks["history"]:
+            if not force and self._checked("history", HISTORY_TTL):
+                return self.storage.history()
+            now = self.clock()
+            et = now.astimezone(ET)
+            if scheduled and (et.weekday() >= 5 or et.hour < 16):
+                return self.storage.history()
+            if scheduled and daily_complete(self.storage.snapshot(et.date().isoformat())):
+                return self.storage.history()
+            end = (et.date() - timedelta(days=int(et.hour < 16))).isoformat()
+            start = (date.fromisoformat(end) - timedelta(days=max(21, 2 * days))).isoformat()
+            series, report = self.sources.daily_series(start, end)
+            anchors = set(series["vix"][0]) | set(series["squeeze"][0])
+            dates = sorted(anchors or series["spx"][0].keys())[-days:]
+            pcr, pcr_report = self.sources.put_call(dates, now)
+            rows = self.storage.upsert(build_daily(series, pcr, dates), merge_daily)
+            self.checked["history"] = time.monotonic()
+            self._update_status("history", report | pcr_report)
+            return rows
+
+    def refresh_quotes(self, force=False):
+        with self.locks["quotes"]:
+            if not force and self._checked("quotes", QUOTE_TTL):
+                return
+            quotes, report = self.sources.quotes()
+            with self.state_lock:
+                self.quotes.update({key: quote for key, quote in quotes.items()
+                                    if quote["as_of"] >= self.quotes.get(key, {}).get("as_of", "")})
+            self.checked["quotes"] = time.monotonic()
+            self._update_status("quotes", report)
+
+    def refresh_chain(self, force=False):
+        with self.locks["chain"]:
+            if not force and self._checked("chain", CHAIN_TTL):
+                return
+            now = self.clock()
+            et = now.astimezone(ET)
+            day = et.date().isoformat()
+            with self.state_lock:
+                spot = self.quotes.get("spx")
+            recent = spot and datetime.fromisoformat(spot["as_of"]).astimezone(ET).date() == et.date()
+            if et.weekday() >= 5 or et.time() < clock_time(9, 30) or not recent:
+                with self.state_lock:
+                    self.health_sources["options.^SPX"] = source_status("awaiting_session")
+                # The next quote refresh can make the chain eligible before its normal TTL.
+                return
+            try:
+                chain = self.chain_fetch(spot["value"], now)
+                chain["spot_as_of"] = spot["as_of"]
+                candidate = empty_record(day)
+                apply_chain(candidate, chain)
+                self.storage.upsert([candidate], merge_daily)
+            except Exception as exc:
+                report = source_status("unavailable", detail=str(exc))
+            else:
+                with self.state_lock:
+                    self.chain = chain
+                status = "partial" if chain.get("failed_expirations") else "ok"
+                report = source_status(status, chain["as_of"], f'{chain["contracts"]} contracts')
+            self.checked["chain"] = time.monotonic()
+            self._update_status("chain", {"options.^SPX": report})
+
+    def refresh(self, include_chain=False, sync_history=False):
+        self.refresh_quotes(force=True)
+        if include_chain:
+            self.refresh_chain(force=True)
+        if sync_history:
+            self.sync_history()
+        return self.dashboard()
+
+    def start_background(self):
+        def repeat(key, interval, action, initial_delay=0):
+            if initial_delay and self.stop.wait(initial_delay):
+                return
+            while not self.stop.is_set():
+                try:
+                    action()
+                except Exception as exc:
+                    LOG.warning("%s refresh failed: %s", key, exc)
+                    self._update_status(key, {key: source_status("unavailable", detail=str(exc))})
+                self.stop.wait(interval)
+
+        workers = (
+            ("quotes", QUOTE_TTL, self.refresh_quotes, 0),
+            ("chain", 20, self.refresh_chain, 2),
+            ("history", HISTORY_TTL, lambda: self.sync_history(
+                days=BACKFILL_DAYS if len(self.storage.history()) < 35 else 8, force=False), 0),
+        )
+        for args in workers:
+            Thread(target=repeat, args=args, daemon=True, name=f"refresh-{args[0]}").start()
+
+    def _live_record(self, history, now):
+        et = now.astimezone(ET)
+        today = et.date().isoformat()
+        with self.state_lock:
+            quotes, chain = self.quotes.copy(), self.chain
+            source_state = self.health_sources.copy()
+        usable = {key: quote for key, quote in quotes.items()
+                  if datetime.fromisoformat(quote["as_of"]).astimezone(ET).date() == et.date()}
+        day = today if usable and et.time() >= clock_time(9, 30) else history[-1]["date"] if history else None
+        record = empty_record(day)
+        # Carry forward each last published measurement independently.
+        for row in history:
+            for key in (*INDICATORS, *AUX_FIELDS):
+                value, meta = observation(row, key)
+                if value is None or not meta:
+                    continue
+                if (key in (*CHAIN_FIELDS, "bs_raw", "live_spx_pcr")
+                        and meta["cadence"] == "bs_chain_live" and row["date"] != today):
+                    continue
+                put(record, key, value, meta)
+        # A historical snapshot may have BS fields in place of the public close.
+        remaining = set(CHAIN_FIELDS)
+        for row in reversed(history):
+            for key, (value, meta) in public_exposure(row).items():
+                if key in remaining:
+                    if (record["provenance"][key]["as_of"] or "") < row["date"]:
+                        put(record, key, value, meta)
+                    remaining.remove(key)
+            if not remaining:
+                break
+
+        if et.weekday() < 5 and clock_time(9, 30) <= et.time() < clock_time(16):
+            for key, quote in usable.items():
+                if now - datetime.fromisoformat(quote["as_of"]) > timedelta(minutes=35):
+                    continue
+                put(record, key, quote["value"], {k: v for k, v in quote.items() if k != "value"})
+            for key, (lhs, rhs) in RATIO_INPUTS.items():
+                ratio(record, key, lhs, rhs)
+
+        if day == today:
+            if not chain:
+                chain = self.storage.snapshot(day).get("aux", {}).get("bs_raw")
+            if chain and datetime.fromisoformat(chain["as_of"]).astimezone(ET).date() == et.date():
+                apply_chain(record, chain)
+        warnings = []
+        if not history:
+            warnings.append("正在加载日频数据。")
+        missing = [key for key, value in record["values"].items() if value is None]
+        if missing:
+            warnings.append("暂无指标：" + "、".join(missing))
+        if record["aux"]["bs_raw"] is None:
+            warnings.append("当前交易日未取得有效 SPX 期权链。敞口采用最近可用的日频来源。")
+        elif record["aux"]["bs_raw"].get("failed_expirations"):
+            warnings.append("SPX 期权链部分期限缺失。详见溯源。")
+        elif now - datetime.fromisoformat(record["aux"]["bs_raw"]["as_of"]) > timedelta(seconds=2 * CHAIN_TTL):
+            warnings.append("正在使用本交易日最近一次取得的 SPX 期权链。")
+        delayed = sum(quote["status"] != "ok" for key, quote in source_state.items() if key.startswith("quote."))
+        if delayed:
+            warnings.append(f"{delayed} 路 Yahoo 盘中报价暂不可用，已保留最近可用数值。")
+        if usable and et.time() < clock_time(16):
+            warnings.append("SKEW 与 CBOE P/C 为日终发布。盘中报价可能延迟。")
+        return record, warnings
+
+    def dashboard(self):
+        history, overrides = self.storage.history(), self.storage.overrides()
+        now = self.clock()
+        record, warnings = self._live_record(history, now)
+        live = apply_override(record, overrides)
+        with self.state_lock:
+            latest_update = max(self.cache_times.values(), default=None)
+        if latest_update:
+            updated = datetime.fromisoformat(latest_update)
+        elif history:
+            updated = datetime.fromtimestamp(self.storage.history_file.stat().st_mtime, UTC)
+        else:
+            updated = now
+        live.update({
+            "trading_date": live.pop("date"),
+            "as_of_utc": updated.astimezone(UTC).isoformat(), "as_of_et": updated.astimezone(ET).isoformat(),
+            "as_of_local": updated.astimezone().isoformat(), "warnings": warnings,
+        })
+        return {"live": live,
+                "history": [apply_override(row, overrides) for row in history[-BACKFILL_DAYS:]],
+                "overrides": overrides}
+
+    def health(self):
+        history = self.storage.history()
+        with self.state_lock:
+            return {
+                "status": "ok" if history else "warming",
+                "cache_timestamps": {key: self.cache_times.get(key) for key in self.locks},
+                "cache_ttl_seconds": {"quotes": QUOTE_TTL, "chain": CHAIN_TTL, "history": HISTORY_TTL},
+                "history": {"count": len(history), "start": history[0]["date"] if history else None,
+                            "end": history[-1]["date"] if history else None,
+                            "complete_days": sum(all(v is not None for v in row["values"].values()) for row in history)},
+                "sources": self.health_sources.copy(),
+            }
+
+    def override(self, payload):
+        if not isinstance(payload, dict) or "date" not in payload:
+            raise ValueError("An override requires a date or 'live'")
+        day = payload["date"]
+        if day == "live":
+            day = self._live_record(self.storage.history(), self.clock())[0]["date"]
+            if day is None:
+                raise ValueError("A trading date is not available yet")
+        date_key(day)
+        if payload.get("clear") is True:
+            values = None
+        else:
+            values = payload.get("values")
+            if not isinstance(values, dict) or not values:
+                raise ValueError("Provide a values object or clear=true")
+            for key, value in values.items():
+                if key not in INDICATORS:
+                    raise ValueError(f"Unknown indicator: {key}")
+                if value is None:
+                    continue
+                if type(value) not in (float, int) or abs(value) > 1e9 or not math.isfinite(value):
+                    raise ValueError(f"Expected a finite numeric value for {key}")
+                if key not in CHAIN_FIELDS and value < 0 or key in ("vix", *RATIO_INPUTS) and value <= 0:
+                    raise ValueError(f"Out-of-range value for {key}")
+                if key == "netDelta" and abs(value) > 150:
+                    raise ValueError("netDelta must be between -150 and 150")
+        self.storage.change_override(day, values)
+        return self.dashboard()

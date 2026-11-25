@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>美股期权微观结构与流动性踩踏监控仪表盘</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/vendor/chart.umd.min.js"></script>
+  <script defer src="/monitor.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body class="min-h-screen font-sans text-slate-900">
+
+  <!-- 顶部轻提示条（替代 alert） -->
+  <div id="toast-container" role="status" aria-live="polite" class="fixed bottom-4 right-4 z-50 pointer-events-none"></div>
+
+  <!-- 顶部状态栏与情景切换 -->
+  <header class="monitor-header bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm" data-mode="loading">
+    <div id="header-inner" class="max-w-[1440px] mx-auto px-4 sm:px-6 py-3.5">
+      <!-- 第一行：标题 + 综合压力指数 + 阶段判定 -->
+      <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div>
+          <div class="flex flex-wrap items-center gap-2.5">
+            <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold tracking-wider uppercase bg-slate-900 text-white">
+              INSTITUTIONAL MONITOR
+            </span>
+            <h1 class="text-lg sm:text-xl font-bold tracking-tight text-slate-900">
+              美股期权微观结构与流动性踩踏监控仪表盘
+            </h1>
+          </div>
+
+        </div>
+
+        <!-- 右侧核心仪表读数：综合压力指数 + 自动阶段徽章 -->
+        <div class="flex flex-wrap items-center gap-3">
+          <div class="flex items-center gap-3 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2">
+            <div>
+              <div class="text-[11px] text-slate-500 font-medium leading-none">综合压力指数</div>
+              <div class="flex items-baseline gap-1 mt-1">
+                <span id="stress-score" class="text-2xl font-bold tabular-nums leading-none text-red-600">--</span>
+                <span class="text-xs text-slate-400 font-medium">/ 100</span>
+              </div>
+            </div>
+            <div class="w-20 sm:w-24 h-2 bg-slate-200 rounded-full overflow-hidden">
+              <div id="stress-bar" class="h-full bg-red-600 transition-all duration-300 rounded-full" style="width: 0%;"></div>
+            </div>
+          </div>
+
+          <div id="regime-badge-box" class="border rounded-lg px-3.5 py-2 bg-red-50 border-red-200">
+            <div class="text-[11px] font-medium text-slate-500 leading-none">系统自动判定阶段</div>
+            <div class="flex items-center gap-2 mt-1">
+              <span id="regime-dot" class="w-2 h-2 rounded-full bg-red-600"></span>
+              <span id="regime-title" class="text-sm font-bold text-red-700 leading-none">等待数据</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="live-controls">
+        <div class="live-readout">
+          <span id="mode-status" class="mode-pill" role="status"><i></i><span>正在载入</span></span>
+          <span id="update-et">美东 ET —</span>
+          <span id="update-local">本地时间 —</span>
+        </div>
+        <div class="live-actions">
+          <label class="auto-refresh"><input type="checkbox" id="auto-refresh" checked> 60s 自动刷新</label>
+          <button id="refresh" class="control primary">立即刷新</button>
+          <button id="open-provenance" class="control">数据口径与溯源</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-[1440px] mx-auto px-4 sm:px-6 py-5 space-y-5">
+    <p id="data-notice" class="notice" role="status" hidden></p>
+      <!-- 第二行：5个预设情景按钮 + 重置按钮 -->
+      <div class="scenario-strip flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5" id="scenario-buttons">
+          <span class="text-xs font-medium text-slate-500 mr-1">情景推演：</span>
+          <button data-scenario="current" class="scenario-btn px-3 py-1.5 rounded-md text-xs font-medium border transition-colors">
+            参考情景（11/19 OPEX 前）
+          </button>
+          <button data-scenario="stage1" class="scenario-btn px-3 py-1.5 rounded-md text-xs font-medium border transition-colors">
+            阶段一：离散繁荣稳态
+          </button>
+          <button data-scenario="stage2" class="scenario-btn px-3 py-1.5 rounded-md text-xs font-medium border transition-colors">
+            阶段二：偏度与个股预警
+          </button>
+          <button data-scenario="stage3_ext" class="scenario-btn px-3 py-1.5 rounded-md text-xs font-medium border transition-colors">
+            阶段三升级：宏观全面防御
+          </button>
+          <button data-scenario="stage4" class="scenario-btn px-3 py-1.5 rounded-md text-xs font-medium border transition-colors">
+            阶段四：OPEX重置/反向Vanna
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2" id="whatif-actions" hidden>
+          <button id="btn-reset" class="control">重置回当前日期/实时</button>
+          <button id="btn-save" class="control primary">保存为当日手动校准</button>
+        </div>
+      </div>
+    <!-- 模块 1：四阶段反馈机制流程图 + 核心传导链条 -->
+    <section class="bg-white border border-slate-200 rounded-lg p-4">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+        <h2 class="text-sm font-bold text-slate-900 flex items-center gap-2">
+          <span class="w-1 h-4 bg-blue-900 rounded-full"></span>
+          期权微观结构四阶段演化与负反馈闭环
+        </h2>
+        <span id="macro-defense-pill" class="hidden inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800 border border-red-300">
+          <span class="w-1.5 h-1.5 rounded-full bg-red-600 animate-pulse"></span>
+          已触发：宏观全面防御升级警报
+        </span>
+      </div>
+
+      <!-- 四阶段横向卡片 -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3" id="stage-cards">
+        <div data-stage="1" class="stage-card rounded-lg border p-3 transition-all">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">STAGE 01</span>
+            <span class="stage-pill text-[11px] font-semibold px-2 py-0.5 rounded">待机</span>
+          </div>
+          <div class="text-sm font-bold text-slate-900 mt-1">缩圈与离散稳态期</div>
+          <p class="text-xs text-slate-500 mt-1 leading-relaxed">
+            卖指数波 + 买个股波压低相关性；做市商正 Gamma 充当阻尼器，机械买盘托举权重股。
+          </p>
+        </div>
+
+        <div data-stage="2" class="stage-card rounded-lg border p-3 transition-all">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">STAGE 02</span>
+            <span class="stage-pill text-[11px] font-semibold px-2 py-0.5 rounded">待机</span>
+          </div>
+          <div class="text-sm font-bold text-slate-900 mt-1">拥挤见顶与先遣撤退期</div>
+          <p class="text-xs text-slate-500 mt-1 leading-relaxed">
+            CBOE SKEW 飙升至 160~170 抢买尾部险；个股 P/C 率先筑底抬头，龙头上升通道松动。
+          </p>
+        </div>
+
+        <div data-stage="3" class="stage-card rounded-lg border p-3 transition-all">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">STAGE 03</span>
+            <span class="stage-pill text-[11px] font-semibold px-2 py-0.5 rounded">待机</span>
+          </div>
+          <div class="text-sm font-bold text-slate-900 mt-1">负反馈翻转与 Vanna 踩踏加速期</div>
+          <p class="text-xs text-slate-500 mt-1 leading-relaxed">
+            离散平仓、VIX > 28 且期限倒挂、VVIX 破红线；负 Gamma 与 Vanna 双重逼迫做市商砸盘。
+          </p>
+        </div>
+
+        <div data-stage="4" class="stage-card rounded-lg border p-3 transition-all">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">STAGE 04</span>
+            <span class="stage-pill text-[11px] font-semibold px-2 py-0.5 rounded">待机</span>
+          </div>
+          <div class="text-sm font-bold text-slate-900 mt-1">极端出清与反向 Vanna 修复期</div>
+          <p class="text-xs text-slate-500 mt-1 leading-relaxed">
+            月度 OPEX 交割重置叠加 Put 获利了结；VVIX 回落与倒挂收窄触发反向 Vanna 空头回补。
+          </p>
+        </div>
+      </div>
+
+      <!-- 核心负反馈传导链条条幅 -->
+      <div class="mt-3 bg-slate-50 border border-slate-200 rounded-md px-3.5 py-2.5 flex flex-wrap items-center gap-y-1.5 text-xs">
+        <span class="font-bold text-slate-800 mr-2 shrink-0">核心负反馈传导链：</span>
+        <div class="flex flex-wrap items-center gap-1.5 text-slate-700 font-medium">
+          <span class="px-2 py-0.5 bg-white border border-slate-200 rounded">相关性抬升</span>
+          <span class="text-slate-400">→</span>
+          <span class="px-2 py-0.5 bg-white border border-slate-200 rounded">离散交易亏损平仓</span>
+          <span class="text-slate-400">→</span>
+          <span class="px-2 py-0.5 bg-white border border-slate-200 rounded">机械买盘消失 &amp; 负Gamma/负Delta挤压</span>
+          <span class="text-slate-400">→</span>
+          <span class="px-2 py-0.5 bg-white border border-slate-200 rounded">VIX/VVIX跳升 &amp; 期限倒挂</span>
+          <span class="text-slate-400">→</span>
+          <span class="px-2 py-0.5 bg-amber-50 border border-amber-200 text-amber-800 rounded font-semibold">Vanna触发</span>
+          <span class="text-slate-400">→</span>
+          <span class="px-2 py-0.5 bg-red-50 border border-red-200 text-red-700 rounded font-semibold">机械式砸盘加速器</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="history-panel bg-white border border-slate-200 rounded-lg p-4" aria-labelledby="history-title">
+      <div class="history-heading">
+        <h2 id="history-title" class="section-title">过去一个月历史趋势与每日回放</h2>
+        <span id="history-span" class="text-xs text-slate-500 tabular-nums">正在载入交易日</span>
+      </div>
+      <div class="replay">
+        <strong id="active-date" aria-live="polite">当前查看：正在载入</strong>
+        <div class="replay-buttons">
+          <button id="go-live" class="control">回到实时最新</button>
+          <button id="previous-date" class="control" disabled>前一日</button>
+          <select id="replay-date" class="control" aria-label="选择回放日期" disabled><option>实时最新</option></select>
+          <button id="next-date" class="control" disabled>后一日</button>
+          <button id="clear-override" class="control" hidden>清除当日手动校准</button>
+        </div>
+        <div class="scrubber">
+          <span id="range-start" aria-hidden="true">—</span>
+          <input type="range" id="replay-range" class="inst-slider" aria-label="拖动选择交易日" min="0" max="1" value="1" disabled>
+          <span id="range-end" aria-hidden="true">—</span>
+        </div>
+      </div>
+      <div id="history-tabs" class="history-tabs" role="tablist" aria-label="历史指标视图">
+        <button id="tab-stress" role="tab" data-trend="stress" aria-controls="trend-panel" aria-selected="true">综合压力指数 &amp; SPX</button>
+        <button id="tab-vol" role="tab" data-trend="vol" aria-controls="trend-panel" aria-selected="false" tabindex="-1">波动率与期限结构</button>
+        <button id="tab-disp" role="tab" data-trend="disp" aria-controls="trend-panel" aria-selected="false" tabindex="-1">离散与龙头</button>
+        <button id="tab-pc" role="tab" data-trend="pc" aria-controls="trend-panel" aria-selected="false" tabindex="-1">期权流量 P/C</button>
+        <button id="tab-dealer" role="tab" data-trend="dealer" aria-controls="trend-panel" aria-selected="false" tabindex="-1">做市商敞口</button>
+      </div>
+      <div id="trend-panel" role="tabpanel" aria-labelledby="tab-stress">
+        <div class="trend-frame"><canvas id="history-chart" role="img" aria-label="历史趋势图，点击任意交易日回放"></canvas></div>
+        <p id="trend-note" class="text-[11px] text-slate-500 mt-1">点击图中任意交易日回放，也可使用上方日期控件。</p>
+      </div>
+      <details class="history-details">
+        <summary>每日数据表 <span id="table-count"></span></summary>
+        <div class="history-table-wrap">
+          <table class="compact-table">
+            <thead><tr><th scope="col">日期</th><th scope="col">压力</th><th scope="col">阶段</th><th scope="col">VIX</th><th scope="col">VIX/VIX3M</th><th scope="col">Equity P/C</th><th scope="col">Index P/C</th><th scope="col">Dealer Gamma ($B)</th><th scope="col">SPX</th></tr></thead>
+            <tbody id="daily-rows"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+
+    <!-- 模块 2：交互式可视化图表区（3栏紧凑布局） -->
+    <section class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <!-- 图表 1：波动率期限结构曲线 -->
+      <div class="bg-white border border-slate-200 rounded-lg p-4 flex flex-col">
+        <div class="chart-heading flex flex-wrap items-start justify-between gap-2 mb-3">
+          <div>
+            <h3 class="text-sm font-bold text-slate-900">波动率期限结构曲线</h3>
+            <p class="text-[11px] text-slate-500 mt-0.5">VIX9D / VIX 30D / VXV 3M（虚线为 28.0 Vanna 阈值）</p>
+          </div>
+          <span id="term-structure-badge" class="shrink-0 text-[11px] font-semibold px-2 py-0.5 rounded border">—</span>
+        </div>
+        <div class="relative h-52 w-full">
+          <canvas id="termStructureChart" role="img" aria-label="波动率期限结构曲线"></canvas>
+        </div>
+        <div class="mt-2 pt-2 border-t border-slate-100 grid grid-cols-3 gap-2 text-center">
+          <div>
+            <div class="text-[11px] text-slate-400">VIX9D</div>
+            <div id="calc-vix9d" class="text-xs font-bold tabular-nums text-slate-800">--</div>
+          </div>
+          <div>
+            <div class="text-[11px] text-slate-400">VIX (30D基准)</div>
+            <div id="calc-vix30" class="text-xs font-bold tabular-nums text-slate-800">--</div>
+          </div>
+          <div>
+            <div class="text-[11px] text-slate-400">VXV (3M)</div>
+            <div id="calc-vxv" class="text-xs font-bold tabular-nums text-slate-800">--</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 图表 2：期权流量扩散对比柱状图 -->
+      <div class="bg-white border border-slate-200 rounded-lg p-4 flex flex-col">
+        <div class="chart-heading flex flex-wrap items-start justify-between gap-2 mb-3">
+          <div>
+            <h3 class="text-sm font-bold text-slate-900">期权流量扩散对比（CBOE Put/Call）</h3>
+            <p class="text-[11px] text-slate-500 mt-0.5">当前量能比 vs 风险扩散红线阈值（0.80 / 1.25 / 1.25）</p>
+          </div>
+          <span id="flow-status-badge" class="shrink-0 text-[11px] font-semibold px-2 py-0.5 rounded border">—</span>
+        </div>
+        <div class="relative h-52 w-full">
+          <canvas id="orderFlowChart" role="img" aria-label="CBOE Put/Call 与红线阈值对比"></canvas>
+        </div>
+        <div class="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
+          <span>结构特征：<strong id="flow-pattern-text" class="text-slate-700">—</strong></span>
+          <span id="live-spx-pcr" class="source-chip" hidden></span>
+        </div>
+      </div>
+
+      <!-- 图表 3：做市商 Gamma 历史底线水位条 -->
+      <div class="bg-white border border-slate-200 rounded-lg p-4 flex flex-col justify-between">
+        <div>
+          <div class="chart-heading flex flex-wrap items-start justify-between gap-2 mb-3">
+            <div>
+              <h3 class="text-sm font-bold text-slate-900">做市商库存与历史底线水位</h3>
+              <p class="text-[11px] text-slate-500 mt-0.5">Dealer Agg Gamma (-8.6B 底线) / SPX GEX / Net Delta</p>
+            </div>
+            <span id="dealer-status-badge" class="shrink-0 text-[11px] font-semibold px-2 py-0.5 rounded border">—</span>
+          </div>
+
+          <!-- 水位条 1：Dealer Agg Gamma -->
+          <div class="space-y-1.5 mb-4">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold text-slate-700">SPX Dealer Agg Gamma</span>
+              <span id="gauge-dealer-val" class="font-bold tabular-nums text-red-600">—</span>
+            </div>
+            <div class="relative h-5 bg-slate-100 border border-slate-200 rounded overflow-hidden">
+              <!-- 负值区底色与正值区底色 -->
+              <div class="absolute inset-y-0 left-0 w-1/2 bg-red-50/70"></div>
+              <div class="absolute inset-y-0 right-0 w-1/2 bg-emerald-50/60"></div>
+              <!-- 历史底线 -8.6B 标记（区间 -10B 到 +10B，-8.6B 在 7% 处） -->
+              <div class="absolute inset-y-0 border-l-2 border-dashed border-red-600 z-10" style="left: 7%;" title="历史底线 -8.6B"></div>
+              <!-- 零轴 Gamma Flip 标记（50% 处） -->
+              <div class="absolute inset-y-0 border-l-2 border-slate-800 z-10" style="left: 50%;" title="Gamma Flip 0B"></div>
+              <!-- 当前值动态填充条 -->
+              <div id="gauge-dealer-bar" class="absolute inset-y-0.5 bg-red-600/85 transition-all duration-300 rounded-sm"></div>
+            </div>
+            <div class="flex justify-between text-[10px] text-slate-500 tabular-nums">
+              <span class="text-red-700 font-semibold">底线 -8.6B</span>
+              <span>零轴翻转 0.0B</span>
+              <span class="text-emerald-700">正Gamma +10B</span>
+            </div>
+          </div>
+
+          <!-- 水位条 2：SPX GEX -->
+          <div class="space-y-1.5 mb-4">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold text-slate-700">SPX Gamma Exposure (GEX)</span>
+              <span id="gauge-gex-val" class="font-bold tabular-nums text-red-600">—</span>
+            </div>
+            <div class="relative h-5 bg-slate-100 border border-slate-200 rounded overflow-hidden">
+              <div class="absolute inset-y-0 left-0 w-1/2 bg-red-50/70"></div>
+              <div class="absolute inset-y-0 right-0 w-1/2 bg-emerald-50/60"></div>
+              <!-- 零轴 50% -->
+              <div class="absolute inset-y-0 border-l-2 border-slate-800 z-10" style="left: 50%;"></div>
+              <!-- 极值参考区间 -$97B ~ -$104B（区间 -130 到 +130） -->
+              <div id="gauge-gex-bar" class="absolute inset-y-0.5 bg-red-600/85 transition-all duration-300 rounded-sm"></div>
+            </div>
+            <div class="flex justify-between text-[10px] text-slate-500 tabular-nums">
+              <span>-$130B (极值)</span>
+              <span>零轴 0B</span>
+              <span>+$130B</span>
+            </div>
+          </div>
+
+          <!-- 水位条 3：Estimated Net Delta Flow -->
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold text-slate-700">Estimated Net Delta Flow</span>
+              <span id="gauge-delta-val" class="font-bold tabular-nums text-red-600">—</span>
+            </div>
+            <div class="relative h-5 bg-slate-100 border border-slate-200 rounded overflow-hidden">
+              <div class="absolute inset-y-0 left-0 w-1/2 bg-red-50/70"></div>
+              <div class="absolute inset-y-0 right-0 w-1/2 bg-emerald-50/60"></div>
+              <div class="absolute inset-y-0 border-l-2 border-slate-800 z-10" style="left: 50%;"></div>
+              <div id="gauge-delta-bar" class="absolute inset-y-0.5 bg-red-600/85 transition-all duration-300 rounded-sm"></div>
+            </div>
+            <div class="flex justify-between text-[10px] text-slate-500 tabular-nums">
+              <span>-150 (持续卖出)</span>
+              <span>零轴平衡点</span>
+              <span>+150 (买回对冲)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="mt-3 pt-2 border-t border-slate-100 text-[11px] text-slate-500 flex items-center justify-between">
+          <span>距离 -8.6B 历史底线缓冲：</span>
+          <strong id="dealer-buffer-text" class="tabular-nums text-red-700">—</strong>
+        </div>
+      </div>
+    </section>
+
+    <!-- 模块 3：五大维度核心指标监控面板（支持输入与滑块实时联动） -->
+    <section class="space-y-3">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <h2 class="text-sm font-bold text-slate-900 flex items-center gap-2">
+          <span class="w-1 h-4 bg-blue-900 rounded-full"></span>
+          五大维度核心指标实时监控与压力测试（支持直接输入或拖动滑块推演）
+        </h2>
+        <div class="flex items-center gap-3 text-[11px] text-slate-500">
+          <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-emerald-500"></span>正常</span>
+          <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-amber-500"></span>警戒</span>
+          <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-red-600"></span>触发红线</span>
+        </div>
+      </div>
+
+      <!-- 动态渲染 5 个维度分组卡片 -->
+      <div id="indicators-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
+    </section>
+
+    <!-- 模块 4：底部每日复盘 Checklist -->
+    <section class="bg-white border border-slate-200 rounded-lg p-4">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3 pb-2.5 border-b border-slate-100">
+        <div>
+          <h2 class="text-sm font-bold text-slate-900 flex items-center gap-2">
+            <span class="w-1 h-4 bg-blue-900 rounded-full"></span>
+            每日复盘 Checklist（支持人工勾选 + 指标自动高亮触发状态）
+          </h2>
+          <p class="text-[11px] text-slate-500 mt-0.5">左侧监控“踩踏向宏观全面防御扩散”，右侧监控“OPEX 交割重置与反向 Vanna 修复”</p>
+        </div>
+        <div class="flex items-center gap-2 text-xs">
+          <span id="checklist-risk-count" class="px-2.5 py-1 rounded bg-red-50 text-red-700 border border-red-200 font-semibold tabular-nums">风险触发: 0/4</span>
+          <span id="checklist-reset-count" class="px-2.5 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold tabular-nums">修复触发: 0/4</span>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <!-- 左侧：风险升级确认项 -->
+        <div class="border border-red-200/80 bg-red-50/20 rounded-lg p-3.5">
+          <div class="flex items-center justify-between mb-2.5">
+            <h3 class="text-xs font-bold text-red-800 uppercase tracking-wide flex items-center gap-1.5">
+              <span class="w-2 h-2 rounded-full bg-red-600"></span>
+              风险升级确认项（向全市场扩散）
+            </h3>
+            <span class="text-[11px] text-red-600/80 font-medium">满足越多，下行加速风险越高</span>
+          </div>
+          <div id="checklist-risk" class="space-y-2"></div>
+        </div>
+
+        <!-- 右侧：止跌与 OPEX 重置确认项 -->
+        <div class="border border-emerald-200/80 bg-emerald-50/20 rounded-lg p-3.5">
+          <div class="flex items-center justify-between mb-2.5">
+            <h3 class="text-xs font-bold text-emerald-800 uppercase tracking-wide flex items-center gap-1.5">
+              <span class="w-2 h-2 rounded-full bg-emerald-600"></span>
+              止跌与 OPEX 重置确认项（反向 Vanna 修复）
+            </h3>
+            <span class="text-[11px] text-emerald-700/80 font-medium">满足越多，空头回补概率越高</span>
+          </div>
+          <div id="checklist-reset" class="space-y-2"></div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 text-center text-[11px] text-slate-400">
+    美股期权微观结构与流动性踩踏监控仪表盘 · 仅用于机构微观结构逻辑推演与复盘参考，不构成投资建议
+  </footer>
+
+  <dialog id="provenance-dialog" aria-labelledby="provenance-title">
+    <div class="provenance-head">
+      <div>
+        <h2 id="provenance-title" class="section-title">数据口径与溯源</h2>
+        <p id="provenance-context" class="text-xs text-slate-500"></p>
+      </div>
+      <form method="dialog"><button class="control" autofocus>关闭</button></form>
+    </div>
+    <div id="provenance-list" class="provenance-list"></div>
+  </dialog>
+
+</body>
+</html>

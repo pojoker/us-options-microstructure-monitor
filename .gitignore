@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+public/
+firebase-debug*.log
+data/.lock
+data/.yfinance/
+data/overrides.json
