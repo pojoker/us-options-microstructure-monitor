@@ -45,10 +45,11 @@ def build_static_site(data_dir: Path, out_dir: Path, sync_days: int = 8, include
     if 'data-static-api=' not in index_html:
         index_html = index_html.replace(
             '<html lang="zh-CN">',
-            '<html lang="zh-CN" data-static-api="/data/dashboard.json">',
+            '<html lang="zh-CN" data-static-api="./data/dashboard.json">',
             1,
         )
     (out_dir / "index.html").write_text(index_html, encoding="utf-8")
+    (out_dir / ".nojekyll").write_text("", encoding="utf-8")
 
     for rel in STATIC_FILES:
         src = WEB_DIR / rel
