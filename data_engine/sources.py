@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import math
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from urllib.error import HTTPError, URLError
@@ -16,6 +17,11 @@ ET = ZoneInfo("America/New_York")
 CBOE_CSV = "https://cdn.cboe.com/api/global/us_indices/daily_prices/{}_History.csv"
 CBOE_PCR = "https://cdn.cboe.com/data/us/options/market_statistics/daily/{}_daily_options"
 SQUEEZE_CSV = "https://squeezemetrics.com/monitor/static/DIX.csv"
+SQUAWK_CURRENT = "https://api.squawkflow.com/api/v1/gex/spx"
+SQUAWK_HISTORICAL = "https://api.squawkflow.com/api/v1/gex/spx/historical?date={}"
+SQUAWK_ARCHIVE = "https://raw.githubusercontent.com/dhawalc/spx-gamma-levels/main/data/daily/{}.json"
+SQUAWK_ARCHIVE_END = "2026-12-11"
+SQUAWK_DOCS = "https://squawkflow.com/docs"
 CBOE_SERIES = {
     "vix": ("VIX", "CLOSE"), "vvix": ("VVIX", "VVIX"),
     "vix3m": ("VIX3M", "CLOSE"), "vix9d": ("VIX9D", "CLOSE"),
@@ -78,14 +84,67 @@ def cboe_history(symbol, column):
 
 
 def squeeze_history(start, end):
-    rows = {}
+    parsed = []
     for row in csv.DictReader(io.StringIO(fetch_text(SQUEEZE_CSV))):
         day = date.fromisoformat(row["date"]).isoformat()
+        parsed.append((day, {key: number(row[key]) for key in ("gex", "dix", "price")}))
+    all_gex = sorted(item["gex"] for _, item in parsed if item["gex"] is not None)
+    min_gex_b = round(all_gex[0] / 1e9, 2) if all_gex else None
+    total_obs = len(all_gex)
+    rows = {}
+    for day, item in parsed:
         if start <= day <= end:
-            rows[day] = {key: number(row[key]) for key in ("gex", "dix", "price")}
+            pct = (round(100 * bisect_right(all_gex, item["gex"]) / total_obs, 2)
+                   if item["gex"] is not None and total_obs else None)
+            rows[day] = {**item, "gex_pct15y": pct, "gex_min15y_b": min_gex_b, "gex_obs15y": total_obs}
     if not rows:
         raise ValueError("empty SqueezeMetrics series in requested range")
     return rows
+
+
+def parse_squawk_payload(payload, expected_day):
+    if isinstance(payload, dict) and "data" in payload:
+        if not payload.get("success"):
+            raise ValueError("SquawkFlow returned success=false")
+        data = payload["data"] or {}
+        if data.get("inputsStale"):
+            raise ValueError(data.get("staleReason") or "SquawkFlow inputsStale=true")
+        as_of = data.get("asOfDate")
+        if expected_day and as_of != expected_day:
+            raise ValueError(f"SquawkFlow asOfDate {as_of} != {expected_day}")
+        net_gex = number(data.get("netGex"))
+        if net_gex is None:
+            raise ValueError("SquawkFlow missing netGex")
+        return {
+            "net_gex_b": round(net_gex / 1e9, 2),
+            "net_gex_raw": net_gex,
+            "oi_settle_date": data.get("oiSettleDate"),
+            "gamma_flip": number(data.get("gexFlipPrice")),
+            "call_wall": number(data.get("callWall")),
+            "put_wall": number(data.get("putWall")),
+            "contracts": int(data["contractsAnalyzed"]) if number(data.get("contractsAnalyzed")) else None,
+            "levels_as_of": data.get("levelsAsOf") or as_of,
+            "source_kind": "squawkflow_api",
+        }
+    if isinstance(payload, dict) and "net_gex_dollars" in payload:
+        as_of = payload.get("date")
+        if expected_day and as_of != expected_day:
+            raise ValueError(f"Archive date {as_of} != {expected_day}")
+        net_gex = number(payload.get("net_gex_dollars"))
+        if net_gex is None:
+            raise ValueError("Archive missing net_gex_dollars")
+        return {
+            "net_gex_b": round(net_gex / 1e9, 2),
+            "net_gex_raw": net_gex,
+            "oi_settle_date": payload.get("oi_settle_date"),
+            "gamma_flip": number(payload.get("zero_gamma_flip")),
+            "call_wall": number(payload.get("call_wall")),
+            "put_wall": number(payload.get("put_wall")),
+            "contracts": int(payload["contracts_analyzed"]) if number(payload.get("contracts_analyzed")) else None,
+            "levels_as_of": as_of,
+            "source_kind": "squawkflow_archive",
+        }
+    raise ValueError("unrecognized SquawkFlow payload")
 
 
 def yahoo_closes(ticker, **parameters):
@@ -220,6 +279,63 @@ class PublicSources:
         status = source_status("partial" if failed else "ok", max(available, default=None),
                                f"{len(available)}/{len(dates)} dates" + (f"; missing: {', '.join(failed)}" if failed else ""))
         return available, {"daily.put_call": status}
+
+    def squawk_gex(self, dates, now):
+        cache = self.storage.squawk_cache()
+        et_now = now.astimezone(ET)
+        today_iso = et_now.date().isoformat()
+
+        def needs_fetch(day):
+            entry = cache.get(day, {})
+            if entry.get("values"):
+                return False
+            if day == today_iso and (et_now.hour, et_now.minute) < (8, 20):
+                return False
+            attempted = entry.get("checked_at")
+            if not attempted:
+                return True
+            st = entry.get("status")
+            if st == "rate_limited":
+                cooldown = timedelta(hours=3)
+            elif st == "not_published":
+                cooldown = timedelta(days=2) if (et_now.date() - date.fromisoformat(day)).days > 5 else timedelta(hours=1)
+            else:
+                cooldown = timedelta(minutes=45)
+            return now - datetime.fromisoformat(attempted) >= cooldown
+
+        pending = [day for day in sorted(set(dates)) if needs_fetch(day)]
+        entries = {}
+        api_budget = 6
+        for day in pending:
+            use_archive = day <= SQUAWK_ARCHIVE_END
+            if not use_archive and api_budget <= 0:
+                break
+            url = SQUAWK_ARCHIVE.format(day) if use_archive else (
+                SQUAWK_CURRENT if day == today_iso else SQUAWK_HISTORICAL.format(day)
+            )
+            if not use_archive:
+                api_budget -= 1
+            try:
+                payload = json.loads(fetch_text(url))
+                parsed = parse_squawk_payload(payload, day)
+                entries[day] = {"values": parsed, "status": "ok", "checked_at": now.isoformat()}
+            except HTTPError as exc:
+                st = ("rate_limited" if exc.code == 429
+                      else "not_published" if exc.code in {403, 404}
+                      else "unavailable")
+                entries[day] = {"status": st, "detail": f"HTTP {exc.code}", "checked_at": now.isoformat()}
+                if exc.code == 429:
+                    break
+            except Exception as exc:
+                entries[day] = {"status": "unavailable", "detail": str(exc), "checked_at": now.isoformat()}
+
+        self.storage.update_squawk_cache(entries)
+        cache.update(entries)
+        available = {day: cache[day]["values"] for day in dates if cache.get(day, {}).get("values")}
+        failed = [day for day in dates if day not in available]
+        status = source_status("partial" if failed else "ok", max(available, default=None),
+                               f"{len(available)}/{len(dates)} dates" + (f"; missing: {', '.join(failed)}" if failed else ""))
+        return available, {"daily.squawk_gex": status}
 
     def quotes(self):
         def fetch(key, ticker):

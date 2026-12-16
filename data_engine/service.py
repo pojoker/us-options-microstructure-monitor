@@ -9,7 +9,7 @@ from threading import Event, Lock, Thread
 from .options_bs import NOTE as CHAIN_NOTE
 from .options_bs import fetch_chain
 from .scoring import INDICATORS, assess, clamp
-from .sources import CBOE_PCR, ET, SQUEEZE_CSV, PublicSources, provenance, source_status
+from .sources import CBOE_PCR, ET, SQUAWK_DOCS, SQUEEZE_CSV, PublicSources, provenance, source_status
 from .storage import date_key
 
 QUOTE_TTL = 60
@@ -21,7 +21,8 @@ RATIO_INPUTS = {"vixVxv": ("vix", "vix3m"), "vix9dVix": ("vix9d", "vix"),
 CHAIN_FIELDS = {"dealerGamma": "bs_dealer_gamma_b", "spxGex": "bs_notional_gex_b",
                 "netDelta": "bs_net_delta_index"}
 AUX_FIELDS = ("spx", "dix", "vix9d", "vix3m", "vixeq", "live_spx_pcr", "bs_raw",
-              "squeezemetrics_gex", "squeezemetrics_dix", "official_spx_pcr", "spx_return_pct")
+              "squeezemetrics_gex", "squeezemetrics_dix", "squeezemetrics_gex_pct15y",
+              "squeezemetrics_gex_min15y_b", "squawkflow_gex", "official_spx_pcr", "spx_return_pct")
 LOG = logging.getLogger(__name__)
 
 
@@ -82,31 +83,61 @@ def historical_delta(dix, dealer_gamma, spx_return_pct, pc_index, pc_equity):
                        - 45 * (pc_index - 1.15) - 60 * (pc_equity - .65), -150, 150), 2)
 
 
+def squawk_exposure_meta(day, sq):
+    settle = sq.get("oi_settle_date") or day
+    contracts = sq.get("contracts")
+    flip = sq.get("gamma_flip")
+    cw, pw = sq.get("call_wall"), sq.get("put_wall")
+    extras = []
+    if contracts:
+        extras.append(f"{contracts:,} 合约全链结算 OI ({settle})")
+    if flip:
+        extras.append(f"Flip {flip:.0f}")
+    if pw and cw:
+        extras.append(f"Put/Call Wall {pw:.0f}/{cw:.0f}")
+    detail = " · ".join(extras) if extras else f"结算 OI {settle}"
+    return provenance(
+        "SquawkFlow · SPX 全链结算 GEX (CC BY-NC 4.0)",
+        "eod_official",
+        day,
+        f"每 1% SPX 波动全链名义 GEX（{detail}；非商业署名源）。",
+        SQUAWK_DOCS,
+    )
+
+
 def public_exposure(record):
+    result = {}
     raw = record["aux"].get("squeezemetrics_gex")
-    if raw is None:
-        return {}
     day = record["date"]
-    gamma = round(raw / 1e9, 2)
-    meta = record["aux_provenance"]["squeezemetrics_gex"]
-    result = {
-        "dealerGamma": (gamma, {**meta, "note": "原始 GEX ÷ 1e9（$B / 1% SPX）"}),
-        "spxGex": (round(gamma * 10, 1), provenance(
-            "SqueezeMetrics 换算估算", "model_proxy", day,
-            "每 1% Gamma 的 10 倍线性尾部敞口，不含非线性重估。", SQUEEZE_CSV)),
-    }
-    inputs = (record["aux"].get("dix"), gamma, record["aux"].get("spx_return_pct"),
-              record["values"].get("pcIndex"), record["values"].get("pcEquity"))
-    if all(value is not None for value in inputs):
-        result["netDelta"] = (historical_delta(*inputs), provenance(
-            "公开模型估算 (Proxy)", "model_proxy", day,
-            "截断至 ±150：800×(DIX−.45) + 5×Gamma + 12×SPX日涨跌幅(%) "
-            "− 45×(指数P/C−1.15) − 60×(个股P/C−.65)。"
-            "输入来自 SqueezeMetrics、Yahoo Finance 和 CBOE。"))
+    gamma = round(raw / 1e9, 2) if raw is not None else None
+    if gamma is not None:
+        meta = record["aux_provenance"]["squeezemetrics_gex"]
+        pct = record["aux"].get("squeezemetrics_gex_pct15y")
+        min15 = record["aux"].get("squeezemetrics_gex_min15y_b")
+        pct_note = f"；2011 年以来 15 年历史低尾分位 {pct:.2f}%（15 年极值 {min15:.2f} $B）" if pct is not None and min15 is not None else ""
+        result["dealerGamma"] = (gamma, {**meta, "note": f"SqueezeMetrics DDOI 做市商方向调整净敞口（原始 GEX ÷ 1e9，$B / 1% SPX{pct_note}）"})
+
+    sq = record["aux"].get("squawkflow_gex")
+    if isinstance(sq, dict) and sq.get("net_gex_b") is not None:
+        result["spxGex"] = (sq["net_gex_b"], squawk_exposure_meta(day, sq))
+    elif gamma is not None:
+        result["spxGex"] = (round(gamma * 10, 1), provenance(
+            "SqueezeMetrics 换算估算 (Fallback)", "model_proxy", day,
+            "SquawkFlow 缺失时的回退估算：每 1% Gamma 的 10 倍线性敞口。", SQUEEZE_CSV))
+
+    if gamma is not None:
+        inputs = (record["aux"].get("dix"), gamma, record["aux"].get("spx_return_pct"),
+                  record["values"].get("pcIndex"), record["values"].get("pcEquity"))
+        if all(value is not None for value in inputs):
+            result["netDelta"] = (historical_delta(*inputs), provenance(
+                "公开模型代理估算 (Proxy)", "model_proxy", day,
+                "公开日频代理指数（截断至 ±150，非交易所真实做市商对冲流）：800×(DIX−.45) + 5×Gamma + 12×SPX日涨跌幅(%) "
+                "− 45×(指数P/C−1.15) − 60×(个股P/C−.65)。"))
     return result
 
 
-def build_daily(series, pcr, dates):
+def build_daily(series, pcr, dates, squawk=None):
+    squawk = squawk or {}
     spx, _ = series["spx"]
     squeeze_rows = series["squeeze"][0]
     combined_spx = {d: row["price"] for d, row in squeeze_rows.items() if row.get("price") is not None} | dict(spx)
@@ -129,6 +160,10 @@ def build_daily(series, pcr, dates):
         put(record, "dix", dix, squeeze_meta)
         put(record, "squeezemetrics_dix", dix, squeeze_meta)
         put(record, "squeezemetrics_gex", gex, squeeze_meta)
+        put(record, "squeezemetrics_gex_pct15y", squeeze.get("gex_pct15y"), squeeze_meta)
+        put(record, "squeezemetrics_gex_min15y_b", squeeze.get("gex_min15y_b"), squeeze_meta)
+        if day in squawk:
+            put(record, "squawkflow_gex", squawk[day], squawk_exposure_meta(day, squawk[day]))
         if observation(record, "spx")[0] is None and squeeze.get("price") is not None:
             put(record, "spx", squeeze["price"],
                 provenance("SqueezeMetrics · SPX 收盘 (Fallback)", "eod_vendor", day,
@@ -146,14 +181,11 @@ def build_daily(series, pcr, dates):
 
 
 def apply_chain(record, chain):
-    meta = provenance("Yahoo Finance ^SPX · Black–Scholes", "bs_chain_live", chain["as_of"],
+    """Attach intraday Yahoo ^SPX option-chain diagnostics to aux ONLY (never overwrites core exposure gauges)."""
+    meta = provenance("Yahoo Finance ^SPX · Black–Scholes (盘中辅助)", "bs_chain_live", chain["as_of"],
                       CHAIN_NOTE, "https://finance.yahoo.com/quote/%5ESPX/options/")
     put(record, "bs_raw", chain, meta)
     put(record, "live_spx_pcr", chain.get("live_spx_pcr"), meta)
-    for key, raw_key in CHAIN_FIELDS.items():
-        value = chain.get(raw_key)
-        if value is not None and value != 0:
-            put(record, key, value, meta)
 
 
 def merge_daily(old, new):
@@ -161,6 +193,11 @@ def merge_daily(old, new):
     record["finalized"] = bool(record.get("finalized") or new.get("finalized"))
     chain = new["aux"].get("bs_raw")
     stored_chain = record["aux"].get("bs_raw")
+    # Clean any legacy bs_chain_live overwrites on core CHAIN_FIELDS so historical rulers stay 100% consistent.
+    for key in CHAIN_FIELDS:
+        if record["provenance"].get(key, {}).get("cadence") == "bs_chain_live":
+            record["values"][key] = None
+            record["provenance"][key] = provenance("暂无数据", "unavailable", None, "等待公开数据源")
     for key in (*INDICATORS, *AUX_FIELDS):
         if key in ("bs_raw", "live_spx_pcr"):
             continue
@@ -168,20 +205,16 @@ def merge_daily(old, new):
         current, current_meta = observation(record, key)
         if value is None or not meta or meta["cadence"] == "bs_chain_live":
             continue
-        if current is not None and current_meta["cadence"] == "eod_official" and meta["cadence"] == "eod_vendor":
+        if current is not None and current_meta and current_meta["cadence"] == "eod_official" and meta["cadence"] in ("eod_vendor", "model_proxy"):
             continue
+        put(record, key, value, meta)
+    for key, (value, meta) in public_exposure(record).items():
         put(record, key, value, meta)
     if stored_chain and (not chain or stored_chain["as_of"] >= chain["as_of"]):
         chain = stored_chain
     if chain:
-        for key in CHAIN_FIELDS:
-            if record["provenance"][key]["cadence"] == "bs_chain_live":
-                record["values"][key] = None
-                record["provenance"][key] = provenance("暂无数据", "unavailable", None, "等待公开数据源")
         record["aux"]["live_spx_pcr"] = None
         record["aux_provenance"].pop("live_spx_pcr", None)
-        for key, (value, meta) in public_exposure(record).items():
-            put(record, key, value, meta)
         apply_chain(record, chain)
     for key, (lhs, rhs) in RATIO_INPUTS.items():
         ratio(record, key, lhs, rhs)
@@ -239,9 +272,18 @@ class DashboardService:
             anchors = set(series["vix"][0]) | set(series["squeeze"][0])
             dates = sorted(anchors or series["spx"][0].keys())[-days:]
             pcr, pcr_report = self.sources.put_call(dates, now)
-            rows = self.storage.upsert(build_daily(series, pcr, dates), merge_daily)
+            squawk_fn = getattr(self.sources, "squawk_gex", None)
+            today_iso = et.date().isoformat()
+            squawk_dates = sorted(set(dates) | ({today_iso} if et.weekday() < 5 else set()))
+            squawk, squawk_report = squawk_fn(squawk_dates, now) if squawk_fn else ({}, {})
+            rows = self.storage.upsert(build_daily(series, pcr, dates, squawk), merge_daily)
+            if today_iso in squawk and today_iso not in dates:
+                today_rec = empty_record(today_iso)
+                put(today_rec, "squawkflow_gex", squawk[today_iso], squawk_exposure_meta(today_iso, squawk[today_iso]))
+                put(today_rec, "spxGex", squawk[today_iso]["net_gex_b"], squawk_exposure_meta(today_iso, squawk[today_iso]))
+                self.storage.upsert([today_rec], merge_daily)
             self.checked["history"] = time.monotonic()
-            self._update_status("history", report | pcr_report)
+            self._update_status("history", report | pcr_report | squawk_report)
             return rows
 
     def refresh_quotes(self, force=False):
@@ -265,7 +307,7 @@ class DashboardService:
             with self.state_lock:
                 spot = self.quotes.get("spx")
             recent = spot and datetime.fromisoformat(spot["as_of"]).astimezone(ET).date() == et.date()
-            if et.weekday() >= 5 or et.time() < clock_time(9, 30) or not recent:
+            if et.weekday() >= 5 or not (clock_time(9, 30) <= et.time() <= clock_time(16, 5)) or not recent:
                 with self.state_lock:
                     self.health_sources["options.^SPX"] = source_status("awaiting_session")
                 # The next quote refresh can make the chain eligible before its normal TTL.
@@ -355,8 +397,14 @@ class DashboardService:
                 ratio(record, key, lhs, rhs)
 
         if day == today:
+            today_snap = self.storage.snapshot(day)
+            sq_today = today_snap.get("aux", {}).get("squawkflow_gex")
+            if isinstance(sq_today, dict) and sq_today.get("net_gex_b") is not None:
+                sq_meta = squawk_exposure_meta(day, sq_today)
+                put(record, "squawkflow_gex", sq_today, sq_meta)
+                put(record, "spxGex", sq_today["net_gex_b"], sq_meta)
             if not chain:
-                chain = self.storage.snapshot(day).get("aux", {}).get("bs_raw")
+                chain = today_snap.get("aux", {}).get("bs_raw")
             if chain and datetime.fromisoformat(chain["as_of"]).astimezone(ET).date() == et.date():
                 apply_chain(record, chain)
         warnings = []
@@ -366,7 +414,7 @@ class DashboardService:
         if missing:
             warnings.append("暂无指标：" + "、".join(missing))
         if record["aux"]["bs_raw"] is None:
-            warnings.append("当前交易日未取得有效 SPX 期权链。敞口采用最近可用的日频来源。")
+            warnings.append("当前交易日暂未采集盘中期权链辅助样本；核心敞口采用 SqueezeMetrics / SquawkFlow 同口径日频序列。")
         elif record["aux"]["bs_raw"].get("failed_expirations"):
             warnings.append("SPX 期权链部分期限缺失。详见溯源。")
         elif now - datetime.fromisoformat(record["aux"]["bs_raw"]["as_of"]) > timedelta(seconds=2 * CHAIN_TTL):

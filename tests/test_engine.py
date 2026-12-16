@@ -12,7 +12,9 @@ from urllib.error import HTTPError
 from data_engine.options_bs import MIN_T, aggregate_chains, greeks, select_expirations
 from data_engine.scoring import INDICATORS, compute_stress_index, detect_regime
 from data_engine.service import DashboardService, empty_record, merge_daily, historical_delta
-from data_engine.sources import CBOE_SERIES, LIVE_TICKERS, PublicSources, cboe_history, provenance
+from data_engine.sources import (
+    CBOE_SERIES, LIVE_TICKERS, PublicSources, cboe_history, parse_squawk_payload, provenance, squeeze_history,
+)
 from data_engine.storage import Storage
 
 NOW = datetime(2026, 11, 24, 16, 15, tzinfo=UTC)
@@ -43,12 +45,20 @@ class FakeSources:
         series = {key: ({day: value}, official) for key, value in raw.items()}
         series["spx"] = ({PREVIOUS: 7000, PRIOR: 7100, day: 7200}, close)
         series["nvda"] = ({day: 170}, close)
-        series["squeeze"] = ({day: dict(gex=1_230_000_000, dix=.42, price=7200)}, {})
+        series["squeeze"] = ({day: dict(gex=1_230_000_000, dix=.42, price=7200,
+                                        gex_pct15y=35.0, gex_min15y_b=-7.5, gex_obs15y=3930)}, {})
         return series, {"daily.vix": {"status": "ok"}}
 
     def put_call(self, dates, now):
         self.pcr_calls += 1
         return {day: dict(pcEquity=.55, pcTotal=.95, pcIndex=1.15) for day in dates}, {}
+
+    def squawk_gex(self, dates, now):
+        return {
+            day: dict(net_gex_b=-88.4, net_gex_raw=-88_400_000_000.0, oi_settle_date=PRIOR,
+                      gamma_flip=7300.0, call_wall=7600.0, put_wall=6900.0, contracts=22500)
+            for day in dates
+        }, {"daily.squawk_gex": {"status": "ok"}}
 
     def quotes(self):
         self.quote_calls += 1
@@ -106,9 +116,11 @@ class OptionsTests(unittest.TestCase):
         result = aggregate_chains(7100, [(TODAY, chain, None), ("2026-12-01", None, "offline")],
                                   [TODAY, "2026-12-01"], NOW)
         self.assertEqual(result["contracts"], 2)
+        self.assertEqual(result["oi_contracts"], 1)
         self.assertEqual(result["volume_fallback_contracts"], 1)
         self.assertEqual(result["live_spx_pcr"], 2)
         self.assertGreater(result["bs_dealer_gamma_b"], 0)
+        self.assertAlmostEqual(result["bs_dealer_gamma_b"], result["bs_0dte_gex_b"], places=3)
         self.assertLess(result["bs_net_delta_flow_m"], 0)
         self.assertTrue(-150 <= result["bs_net_delta_index"] < 0)
         self.assertEqual(result["failed_expirations"], {"2026-12-01": "offline"})
@@ -159,6 +171,35 @@ class SourceTests(unittest.TestCase):
             source.put_call([PRIOR, TODAY], NOW + timedelta(hours=1))
             self.assertEqual(fetch.call_count, 3)
 
+    def test_squawk_payload_and_squeeze_15y_percentile(self):
+        live_obj = {
+            "success": True,
+            "data": {
+                "asOfDate": "2026-12-16", "oiSettleDate": "2026-12-15",
+                "netGex": -98_293_512_627.13, "inputsStale": False,
+                "gexFlipPrice": 7292.58, "callWall": 7600.0, "putWall": 6800.0,
+                "contractsAnalyzed": 23272, "levelsAsOf": "2026-12-16T08:15:01-05:00",
+            },
+        }
+        parsed = parse_squawk_payload(live_obj, "2026-12-16")
+        self.assertEqual(parsed["net_gex_b"], -98.29)
+        self.assertEqual(parsed["contracts"], 23272)
+        archive_obj = {
+            "date": "2026-11-18", "net_gex_dollars": -104_279_100_000.0,
+            "zero_gamma_flip": 7400.0, "call_wall": 7700.0, "put_wall": 7000.0,
+            "oi_settle_date": "2026-11-17", "contracts_analyzed": 21000,
+        }
+        self.assertEqual(parse_squawk_payload(archive_obj, "2026-11-18")["net_gex_b"], -104.28)
+        with self.assertRaises(ValueError):
+            parse_squawk_payload({"success": True, "data": {"asOfDate": "2026-12-16", "inputsStale": True, "netGex": -1}}, "2026-12-16")
+
+        csv_body = "date,price,dix,gex\n2022-01-20,4482,.41,-7500000000\n2026-11-23,7200,.42,-1170000000\n2026-11-24,7210,.45,2500000000\n2026-11-25,7220,.46,5000000000\n"
+        with patch("data_engine.sources.fetch_text", return_value=csv_body):
+            rows = squeeze_history("2026-11-23", "2026-11-24")
+        self.assertEqual(rows["2026-11-23"]["gex_min15y_b"], -7.5)
+        self.assertEqual(rows["2026-11-23"]["gex_pct15y"], 50.0)
+        self.assertEqual(rows["2026-11-24"]["gex_pct15y"], 75.0)
+
 
 class ServiceTests(unittest.TestCase):
     def setUp(self):
@@ -191,7 +232,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.storage.snapshot(PRIOR), row)
         self.assertIsNone(row["aux"]["bs_raw"])
         self.assertEqual(row["values"]["dealerGamma"], 1.23)
-        self.assertEqual(row["values"]["spxGex"], 12.3)
+        self.assertEqual(row["values"]["spxGex"], -88.4)
+        self.assertEqual(row["provenance"]["spxGex"]["cadence"], "eod_official")
         self.assertEqual(row["provenance"]["netDelta"]["cadence"], "model_proxy")
         self.assertEqual(row["values"]["vixVxv"], 26 / 25)
 
@@ -207,8 +249,12 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(live["provenance"]["vix"]["cadence"], "live_intraday")
         self.assertEqual(live["provenance"]["vixVxv"]["cadence"], "live_intraday")
         self.assertEqual(live["provenance"]["pcIndex"]["as_of"], PRIOR)
-        self.assertEqual(live["provenance"]["dealerGamma"]["cadence"], "bs_chain_live")
+        # Core exposure fields stay on consistent EOD/SquawkFlow rulers instead of bs_chain_live overwrite!
+        self.assertEqual(live["provenance"]["dealerGamma"]["cadence"], "eod_official")
+        self.assertEqual(live["values"]["dealerGamma"], 1.23)
+        self.assertEqual(live["values"]["spxGex"], -88.4)
         self.assertEqual(live["aux"]["live_spx_pcr"], 1.4)
+        self.assertEqual(live["aux"]["bs_raw"]["bs_dealer_gamma_b"], -5.2)
         self.assertFalse(self.storage.snapshot(TODAY)["finalized"])
 
     def test_mixed_quote_dates_preserve_published_ratio(self):
@@ -231,7 +277,9 @@ class ServiceTests(unittest.TestCase):
         final = self.service.sync_history()[-1]
         self.assertEqual(final["date"], TODAY)
         self.assertTrue(final["finalized"])
-        self.assertEqual(final["values"]["dealerGamma"], -5.2)
+        self.assertEqual(final["values"]["dealerGamma"], 1.23)
+        self.assertEqual(final["values"]["spxGex"], -88.4)
+        self.assertEqual(final["aux"]["bs_raw"]["bs_dealer_gamma_b"], -5.2)
         self.assertEqual(final["aux"]["squeezemetrics_gex"], 1_230_000_000)
         self.assertEqual(final["aux"]["squeezemetrics_dix"], .42)
         self.assertEqual(self.service.dashboard()["live"]["provenance"]["vix"]["as_of"], TODAY)

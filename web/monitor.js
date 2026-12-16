@@ -239,7 +239,7 @@ const INDICATOR_GROUPS = [
         name: 'SPX Dealer Agg Gamma',
         unit: ' $B',
         min: -10.0, max: 10.0, step: 0.1, decimals: 1,
-        thresholdText: '历史底线 -8.6 $B / 零轴翻转',
+        thresholdText: '15年同口径极值 -7.5 $B（情景预设 -8.6 $B）',
         evalStatus: (v) => v <= -5.0 ? 'red' : (v < 0 ? 'amber' : 'green')
       },
       {
@@ -247,7 +247,7 @@ const INDICATOR_GROUPS = [
         name: 'Estimated Net Delta Flow',
         unit: '',
         min: -150, max: 150, step: 1, decimals: 0,
-        thresholdText: '零轴平衡点（负值=机械卖出对冲）',
+        thresholdText: '零轴平衡点（公开日频代理 Proxy，负值=偏空对冲）',
         evalStatus: (v) => v <= -60 ? 'red' : (v < 0 ? 'amber' : 'green')
       }
     ]

@@ -268,13 +268,30 @@ function renderCoreCharts({values: s, aux, provenance}) {
     bar.className = `absolute inset-y-0.5 transition-all duration-300 rounded-sm ${value < 0 ? 'bg-red-600/85' : 'bg-emerald-600/85'}`;
   }
   const gammaValid = Number.isFinite(s.dealerGamma);
-  const buffer = gammaValid ? s.dealerGamma + 8.6 : null;
+  const isPresetGamma = ['what_if', 'manual'].includes(provenance.dealerGamma?.cadence);
+  const floorVal = (!isPresetGamma && Number.isFinite(aux.squeezemetrics_gex_min15y_b)) ? aux.squeezemetrics_gex_min15y_b : -8.6;
+  const floorAbs = Math.abs(floorVal);
+  const floorPct = clamp(50 + (floorVal / 10) * 50, 2, 49);
+  const floorLine = $('dealer-floor-line');
+  if (floorLine) {
+    floorLine.style.left = `${floorPct}%`;
+    floorLine.title = isPresetGamma ? `情景预设底线 ${format(floorVal, 1)}B` : `SqueezeMetrics 15年极值 ${format(floorVal, 1)}B`;
+  }
+  const floorLabel = $('dealer-floor-label');
+  if (floorLabel) floorLabel.textContent = isPresetGamma ? `底线 ${format(floorVal, 1)}B` : `15年极值 ${format(floorVal, 1)}B`;
+  const bufferLabel = $('dealer-buffer-label');
+  if (bufferLabel) bufferLabel.textContent = isPresetGamma ? `距离 ${format(floorVal, 1)}B 预设底线缓冲：` : `距离 ${format(floorVal, 1)}B 15年极值缓冲：`;
+
+  const buffer = gammaValid ? s.dealerGamma + floorAbs : null;
+  const pct15y = !isPresetGamma && Number.isFinite(aux.squeezemetrics_gex_pct15y) ? aux.squeezemetrics_gex_pct15y : null;
+  const pctSuffix = pct15y !== null ? `（15年 ${format(pct15y, 1)}% 分位）` : '';
   $('dealer-buffer-text').textContent = !gammaValid ? '—' :
-    buffer <= 0 ? `已跌穿底线 ${format(Math.abs(buffer), 1)} $B` : `+${format(buffer, 1)} $B`;
+    buffer <= 0 ? `已跌穿极值 ${format(Math.abs(buffer), 1)} $B${pctSuffix}` : `+${format(buffer, 1)} $B${pctSuffix}`;
   $('dealer-buffer-text').dataset.tone = gammaValid && buffer < 2 ? 'red' : 'slate';
   setBadge($('dealer-status-badge'), !gammaValid ? '数据待齐' :
-    buffer <= 0 ? '击穿历史底线' : s.dealerGamma < 0 ? '负 Gamma 加速区' : '正 Gamma 阻尼区',
-    !gammaValid ? 'slate' : s.dealerGamma < 0 ? 'red' : 'green');
+    buffer <= 0 ? (isPresetGamma ? '击穿预设底线' : '触及15年极值') :
+    s.dealerGamma < 0 ? (pct15y !== null ? `负 Gamma 区 · ${format(pct15y, 1)}%分位` : '负 Gamma 加速区') : '正 Gamma 阻尼区',
+    !gammaValid ? 'slate' : buffer <= 0 ? 'red' : s.dealerGamma < 0 ? 'amber' : 'green');
 }
 
 const checklistInputs = {
@@ -386,9 +403,9 @@ const chartViews = {
     ['全市场 / 指数红线 1.25', () => 1.25, '#dc2626', 'y', true],
   ]},
   dealer: {axes: {y: ['敞口 ($B)'], alt: ['Delta 指数 / DIX (%)']}, series: [
-    ['Dealer Agg Gamma ($B / 1%)', r => r.values.dealerGamma, '#1e3a8a'],
-    ['SPX GEX ($B)', r => r.values.spxGex, '#7c3aed'],
-    ['Net Delta Flow', r => r.values.netDelta, '#ea580c', 'alt'],
+    ['Dealer Agg Gamma · SqueezeMetrics ($B)', r => r.values.dealerGamma, '#1e3a8a'],
+    ['SPX 全链 GEX · SquawkFlow ($B)', r => r.aux.squawkflow_gex?.net_gex_b ?? (r.provenance?.spxGex?.cadence === 'eod_official' ? r.values.spxGex : null), '#7c3aed'],
+    ['Net Delta Proxy', r => r.values.netDelta, '#ea580c', 'alt'],
     ['SqueezeMetrics DIX (%)', r => r.aux.dix == null ? null : r.aux.dix * 100, '#0f766e', 'alt'],
   ]},
 };
@@ -452,7 +469,7 @@ function renderTrend() {
     },
   });
   $('trend-note').textContent = trend === 'dealer' ?
-    '点击任意交易日回放。日频模型与本地 BS 样本可能交替出现，来源见指标溯源。' :
+    '点击任意交易日回放。Dealer Gamma 统一采用 SqueezeMetrics 同口径日频序列，SPX GEX 统一采用 SquawkFlow 全链结算 OI 序列。' :
     '点击图中任意交易日回放，也可使用上方日期控件。';
 }
 
@@ -482,12 +499,25 @@ function renderProvenance() {
     if (meta.note) row.append(newElement('p', meta.note, 'provenance-note'));
     list.append(row);
   }
+  if (aux.squawkflow_gex) {
+    const sq = aux.squawkflow_gex;
+    const sqRow = newElement('div', undefined, 'provenance-row');
+    sqRow.append(
+      newElement('h3', 'SquawkFlow SPX 全链 GEX 关键点位'),
+      newElement('p', `全链 GEX ${format(sq.net_gex_b)} $B · 覆盖 ${sq.contracts ?? '—'} 个合约 · 结算 OI 日期 ${sq.oi_settle_date || '—'}`),
+      newElement('p', `Gamma Flip ${format(sq.gamma_flip, 0)} · Put Wall ${format(sq.put_wall, 0)} · Call Wall ${format(sq.call_wall, 0)}`, 'provenance-note')
+    );
+    list.append(sqRow);
+  }
   if (aux.bs_raw) {
     const bs = aux.bs_raw;
     const detail = newElement('div', undefined, 'provenance-row');
-    detail.append(newElement('h3', 'SPX 样本覆盖'),
-      newElement('p', `${bs.used_expirations.length}/${bs.requested_expirations.length} 个到期日 · ${bs.contracts} 个有效合约 · SPX P/C ${format(bs.live_spx_pcr)}`),
-      newElement('p', `到期日 ${bs.used_expirations.join('、')} · 原始 Delta ${format(bs.bs_net_delta_flow_m)} $M`, 'provenance-note'));
+    const splitText = Number.isFinite(bs.bs_0dte_gex_b)
+      ? ` · 分期限毛GEX：0DTE ${format(bs.bs_0dte_gex_b)} $B / 近7日 ${format(bs.bs_near_7d_gex_b)} $B / 远月 ${format(bs.bs_far_gex_b)} $B`
+      : '';
+    detail.append(newElement('h3', 'SPX 盘中期权链辅助透视（不覆盖核心水位条）'),
+      newElement('p', `${bs.used_expirations.length}/${bs.requested_expirations.length} 个到期日 · ${bs.oi_contracts ?? bs.contracts}/${bs.contracts} 个有效 OI 合约 · 盘中成交 P/C ${format(bs.live_spx_pcr)}`),
+      newElement('p', `到期日 ${bs.used_expirations.join('、')}${splitText}`, 'provenance-note'));
     const unavailable = Object.keys(bs.failed_expirations || {});
     if (unavailable.length) detail.append(newElement('p', `缺失到期日 ${unavailable.join('、')}`, 'provenance-note'));
     list.append(detail);

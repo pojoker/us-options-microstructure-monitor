@@ -13,9 +13,8 @@ ET = ZoneInfo("America/New_York")
 RATE = .045
 MIN_T = 1 / 252 / 6.5
 GEX_SCALE = 10.0
-NOTE = ("Yahoo ^SPX 代表性期限；Call 正 Gamma、Put 负 Gamma。"
-        "以 OI 加权，OI 缺失时用成交量替代；Net Delta 使用成交量和理论 Delta，"
-        "成交方向未知；GEX 为每 1% Gamma 的 10 倍线性换算。")
+NOTE = ("Yahoo ^SPX 代表性期限盘中期权链诊断（仅作辅助透视，不覆盖主评分与日线历史）；"
+        "仅计入 OI > 0 的有效未平仓合约，按到期日拆分为当日 0DTE、近端交割与远端期限。")
 
 
 def greeks(spot, strike, volatility, years, is_put=False):
@@ -41,16 +40,20 @@ def select_expirations(expirations, trading_day):
 
 def aggregate_chains(spot, chains, expirations, now):
     gex = delta_flow = gross_delta = call_volume = put_volume = 0.0
-    valid = traded = volume_fallback = 0
+    valid = traded = oi_contracts = volume_only = 0
     used = []
     failed = {}
+    by_expiry = {}
+    today_et = now.astimezone(ET).date()
     for expiry, chain, error in chains:
         if error:
             failed[expiry] = error
             continue
-        expiry_at = datetime.combine(date.fromisoformat(expiry), time(16), ET)
+        exp_date = date.fromisoformat(expiry)
+        expiry_at = datetime.combine(exp_date, time(16), ET)
         years = (expiry_at - now).total_seconds() / (365 * 86400)
         before = valid
+        exp_gex = 0.0
         for is_put, contracts in ((False, chain.calls), (True, chain.puts)):
             for contract in contracts.itertuples(index=False):
                 strike = number(contract.strike)
@@ -60,7 +63,13 @@ def aggregate_chains(spot, chains, expirations, now):
                 if not strike or strike <= 0 or not iv or iv <= .01 or not (open_interest or volume):
                     continue
                 gamma, delta = greeks(spot, strike, iv, years, is_put)
-                gex += (-1 if is_put else 1) * gamma * (open_interest or volume) * 100 * spot ** 2 * .01
+                if open_interest > 0:
+                    contrib = (-1 if is_put else 1) * gamma * open_interest * 100 * spot ** 2 * .01
+                    gex += contrib
+                    exp_gex += contrib
+                    oi_contracts += 1
+                else:
+                    volume_only += 1
                 flow = delta * volume * 100 * spot
                 gross_delta += abs(flow)
                 delta_flow += flow
@@ -70,23 +79,31 @@ def aggregate_chains(spot, chains, expirations, now):
                     call_volume += volume
                 traded += bool(volume)
                 valid += 1
-                volume_fallback += not open_interest
         if valid > before:
             used.append(expiry)
+            by_expiry[expiry] = round(exp_gex / 1e9, 3)
         else:
             failed[expiry] = "no eligible contracts"
 
     if not valid:
         raise ValueError("no eligible ^SPX contracts: " + str(failed))
     gamma_b = gex / 1e9
+    dte0_b = sum(val for exp, val in by_expiry.items() if (date.fromisoformat(exp) - today_et).days == 0)
+    near_b = sum(val for exp, val in by_expiry.items() if 1 <= (date.fromisoformat(exp) - today_et).days <= 7)
+    far_b = sum(val for exp, val in by_expiry.items() if (date.fromisoformat(exp) - today_et).days > 7)
     return {
         "bs_dealer_gamma_b": round(gamma_b, 4),
         "bs_notional_gex_b": round(gamma_b * GEX_SCALE, 3),
+        "bs_0dte_gex_b": round(dte0_b, 3),
+        "bs_near_7d_gex_b": round(near_b, 3),
+        "bs_far_gex_b": round(far_b, 3),
+        "bs_by_expiry_gex_b": by_expiry,
         "bs_net_delta_index": round(clamp(150 * delta_flow / gross_delta, -150, 150), 2) if gross_delta else None,
         "bs_net_delta_flow_m": round(delta_flow / 1e6, 3),
         "bs_gross_delta_flow_m": round(gross_delta / 1e6, 3),
         "live_spx_pcr": round(put_volume / call_volume, 4) if call_volume else None,
-        "contracts": valid, "traded_contracts": traded, "volume_fallback_contracts": volume_fallback,
+        "contracts": valid, "oi_contracts": oi_contracts, "traded_contracts": traded,
+        "volume_fallback_contracts": volume_only,
         "call_volume": int(call_volume), "put_volume": int(put_volume), "spot": spot,
         "requested_expirations": expirations, "used_expirations": used, "failed_expirations": failed,
         "as_of": now.astimezone(UTC).isoformat(), "note": NOTE,
