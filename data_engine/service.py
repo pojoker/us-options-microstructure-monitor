@@ -108,8 +108,10 @@ def public_exposure(record):
 
 def build_daily(series, pcr, dates):
     spx, _ = series["spx"]
-    spx_dates = sorted(spx)
-    previous = {day: spx[prior] for prior, day in zip(spx_dates, spx_dates[1:])}
+    squeeze_rows = series["squeeze"][0]
+    combined_spx = {d: row["price"] for d, row in squeeze_rows.items() if row.get("price") is not None} | dict(spx)
+    spx_dates = sorted(combined_spx)
+    previous = {day: combined_spx[prior] for prior, day in zip(spx_dates, spx_dates[1:])}
     records = []
     for day in dates:
         record = empty_record(day)
@@ -120,13 +122,17 @@ def build_daily(series, pcr, dates):
         for name, value in pcr.get(day, {}).items():
             put(record, name, value, provenance("CBOE EOD官方 · Daily Options Market Statistics",
                                                 "eod_official", day, "每日成交量 Put/Call 比", CBOE_PCR.format(day)))
-        squeeze = series["squeeze"][0].get(day, {})
+        squeeze = squeeze_rows.get(day, {})
         gex, dix = squeeze.get("gex"), squeeze.get("dix")
         squeeze_meta = provenance("SqueezeMetrics · DIX/GEX", "eod_official", day,
                                   "公开日频序列", SQUEEZE_CSV)
         put(record, "dix", dix, squeeze_meta)
         put(record, "squeezemetrics_dix", dix, squeeze_meta)
         put(record, "squeezemetrics_gex", gex, squeeze_meta)
+        if observation(record, "spx")[0] is None and squeeze.get("price") is not None:
+            put(record, "spx", squeeze["price"],
+                provenance("SqueezeMetrics · SPX 收盘 (Fallback)", "eod_vendor", day,
+                           "Yahoo 日线暂缺时回退至 SqueezeMetrics 同日 SPX 收盘价", SQUEEZE_CSV))
         spx_close, _ = observation(record, "spx")
         if spx_close is not None and day in previous:
             spx_return = 100 * (spx_close / previous[day] - 1)

@@ -103,11 +103,12 @@ def yahoo_closes(ticker, **parameters):
 
 def yahoo_history(ticker, start, end):
     closes = yahoo_closes(ticker,
-        start=start, end=(date.fromisoformat(end) + timedelta(days=1)).isoformat(),
+        start=start, end=(date.fromisoformat(end) + timedelta(days=2)).isoformat(),
         timeout=10,
     )
-    return {timestamp.date().isoformat(): close for timestamp, raw in closes.items()
-            if (close := number(raw)) is not None and close > 0}
+    return {day: close for timestamp, raw in closes.items()
+            if start <= (day := timestamp.date().isoformat()) <= end
+            and (close := number(raw)) is not None and close > 0}
 
 
 def yahoo_quote(ticker):
