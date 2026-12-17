@@ -18,7 +18,7 @@ const SCENARIOS = {
       pcIndex: 1.15,
       spxGex: -100.5,
       dealerGamma: -7.3,
-      netDelta: -110
+      dixPct: 39.8
     }
   },
   stage1: {
@@ -37,7 +37,7 @@ const SCENARIOS = {
       pcIndex: 1.05,
       spxGex: 85.0,
       dealerGamma: 4.8,
-      netDelta: 65
+      dixPct: 46.5
     }
   },
   stage2: {
@@ -56,7 +56,7 @@ const SCENARIOS = {
       pcIndex: 1.12,
       spxGex: 12.0,
       dealerGamma: 0.4,
-      netDelta: -15
+      dixPct: 44.0
     }
   },
   stage3_ext: {
@@ -75,7 +75,7 @@ const SCENARIOS = {
       pcIndex: 1.42,
       spxGex: -118.0,
       dealerGamma: -9.1,
-      netDelta: -138
+      dixPct: 38.6
     }
   },
   stage4: {
@@ -94,7 +94,7 @@ const SCENARIOS = {
       pcIndex: 1.22,
       spxGex: -18.0,
       dealerGamma: -1.4,
-      netDelta: 15
+      dixPct: 45.3
     }
   }
 };
@@ -243,12 +243,12 @@ const INDICATOR_GROUPS = [
         evalStatus: (v) => v <= -5.0 ? 'red' : (v < 0 ? 'amber' : 'green')
       },
       {
-        key: 'netDelta',
-        name: 'Estimated Net Delta Flow',
-        unit: '',
-        min: -150, max: 150, step: 1, decimals: 0,
-        thresholdText: '零轴平衡点（公开日频代理 Proxy，负值=偏空对冲）',
-        evalStatus: (v) => v <= -60 ? 'red' : (v < 0 ? 'amber' : 'green')
+        key: 'dixPct',
+        name: 'SqueezeMetrics DIX 暗池买盘占比',
+        unit: '%',
+        min: 35.0, max: 52.0, step: 0.1, decimals: 1,
+        thresholdText: '44% 均衡中枢（<40.5% 买盘枯竭 / ≥45% 机构吸筹）',
+        evalStatus: (v) => v < 40.5 ? 'red' : (v < 43.5 ? 'amber' : 'green')
       }
     ]
   }
@@ -285,9 +285,9 @@ const CHECKLIST_RISK = [
 const CHECKLIST_RESET = [
   {
     id: 'reset_1',
-    text: '月度 OPEX 交割日落地，Net Delta 与 GEX 出现周期性重置回拉',
-    sub: 'SPX GEX 收窄至 -30B 以上或 Net Delta 回升至零轴上方',
-    checkAuto: (s) => s.spxGex > -30 && s.netDelta >= 0
+    text: '月度 OPEX 交割日落地，GEX 负值收窄且暗池 DIX 买盘回暖',
+    sub: 'SPX GEX 收窄至 -30B 以上且 DIX 暗池买盘占比回升至 43.5% 上方',
+    checkAuto: (s) => s.spxGex > -30 && s.dixPct >= 43.5
   },
   {
     id: 'reset_2',
@@ -325,10 +325,10 @@ function computeStressIndex(s) {
   const termScore1 = clamp(((s.vixVxv - 0.88) / (1.12 - 0.88)) * 9, 0, 9);
   const termScore2 = clamp(((s.vix9dVix - 0.88) / (1.12 - 0.88)) * 6, 0, 6);
 
-  // 做市商负敞口 (30分)
+  // 做市商负敞口与暗池买盘枯竭 (30分)
   const gexScore = clamp(((20 - s.spxGex) / 140) * 12, 0, 12);
   const dealerScore = clamp(((1 - s.dealerGamma) / 10) * 10, 0, 10);
-  const deltaScore = clamp(((20 - s.netDelta) / 160) * 8, 0, 8);
+  const deltaScore = clamp(((45.5 - s.dixPct) / (45.5 - 38.5)) * 8, 0, 8);
 
   // 离散平仓 (15分)
   const dispScore = clamp(((2.5 - s.vixeqVix) / (2.5 - 1.35)) * 15, 0, 15);
@@ -377,12 +377,12 @@ function detectRegime(s) {
     };
   }
 
-  // 阶段四：OPEX 重置与反向 Vanna 修复（倒挂解除、VVIX 回落至 110 下方、Delta 回正且 GEX 已从深度负值收敛，且非高 SKEW 预警）
+  // 阶段四：OPEX 重置与反向 Vanna 修复（倒挂解除、VVIX 回落至 110 下方、暗池 DIX 买盘回暖至 43.5% 上方且 GEX 已从深度负值收敛）
   if (
     s.vixVxv < 1.00 &&
     s.vvix < 110 &&
     s.skew < 155 &&
-    s.netDelta >= 0 &&
+    s.dixPct >= 43.5 &&
     s.spxGex < 25 &&
     s.vixeqVix < 2.0
   ) {

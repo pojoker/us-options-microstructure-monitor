@@ -253,7 +253,6 @@ function renderCoreCharts({values: s, aux, provenance}) {
   for (const [id, key, limit, digits, unit] of [
     ['dealer', 'dealerGamma', 10, 1, ' $B'],
     ['gex', 'spxGex', 130, 1, ' $B'],
-    ['delta', 'netDelta', 150, 0, ''],
   ]) {
     const value = s[key];
     const valid = Number.isFinite(value);
@@ -266,6 +265,24 @@ function renderCoreCharts({values: s, aux, provenance}) {
     bar.style.width = `${percent}%`;
     bar.style.left = `${value < 0 ? 50 - percent : 50}%`;
     bar.className = `absolute inset-y-0.5 transition-all duration-300 rounded-sm ${value < 0 ? 'bg-red-600/85' : 'bg-emerald-600/85'}`;
+  }
+  const dixVal = s.dixPct;
+  const dixValid = Number.isFinite(dixVal);
+  const dixNode = $('gauge-dix-val');
+  if (dixNode) {
+    const dpTot = aux.finra_darkpool?.core9_total_usd_b;
+    const dpExtra = Number.isFinite(dpTot) ? ` · 核心池 $${format(dpTot, 1)}B` : '';
+    dixNode.textContent = dixValid ? `${format(dixVal, 1)}%${dpExtra}` : '—';
+    dixNode.dataset.tone = !dixValid ? 'slate' : dixVal < 40.5 ? 'red' : dixVal >= 44.5 ? 'green' : 'slate';
+    dixNode.title = provenance.dixPct?.source || '';
+  }
+  const dixBar = $('gauge-dix-bar');
+  if (dixBar) {
+    const dixDiff = dixValid ? dixVal - 44.0 : 0;
+    const dixPctWidth = dixValid ? Math.min(Math.abs(dixDiff) / 8.0, 1) * 50 : 0;
+    dixBar.style.width = `${dixPctWidth}%`;
+    dixBar.style.left = `${dixDiff < 0 ? 50 - dixPctWidth : 50}%`;
+    dixBar.className = `absolute inset-y-0.5 transition-all duration-300 rounded-sm ${dixDiff < 0 ? (dixVal < 40.5 ? 'bg-red-600/85' : 'bg-amber-500/85') : 'bg-emerald-600/85'}`;
   }
   const gammaValid = Number.isFinite(s.dealerGamma);
   const isPresetGamma = ['what_if', 'manual'].includes(provenance.dealerGamma?.cadence);
@@ -296,7 +313,7 @@ function renderCoreCharts({values: s, aux, provenance}) {
 
 const checklistInputs = {
   risk_1: ['pcEquity', 'pcTotal'], risk_2: ['pcIndex'], risk_3: ['dealerGamma'],
-  risk_4: ['vix', 'vixVxv', 'vvix'], reset_1: ['spxGex', 'netDelta'],
+  risk_4: ['vix', 'vixVxv', 'vvix'], reset_1: ['spxGex', 'dixPct'],
   reset_2: ['vvix'], reset_3: ['vixVxv', 'vix9dVix'], reset_4: ['vixeqVix', 'vix'],
 };
 
@@ -402,11 +419,18 @@ const chartViews = {
     ['个股红线 0.80', () => .8, '#d97706', 'y', true],
     ['全市场 / 指数红线 1.25', () => 1.25, '#dc2626', 'y', true],
   ]},
-  dealer: {axes: {y: ['敞口 ($B)'], alt: ['Delta 指数 / DIX (%)']}, series: [
+  dealer: {axes: {y: ['敞口 ($B)'], alt: ['暗池买盘 DIX (%)']}, series: [
     ['Dealer Agg Gamma · SqueezeMetrics ($B)', r => r.values.dealerGamma, '#1e3a8a'],
     ['SPX 全链 GEX · SquawkFlow ($B)', r => r.aux.squawkflow_gex?.net_gex_b ?? (r.provenance?.spxGex?.cadence === 'eod_official' ? r.values.spxGex : null), '#7c3aed'],
-    ['Net Delta Proxy', r => r.values.netDelta, '#ea580c', 'alt'],
-    ['SqueezeMetrics DIX (%)', r => r.aux.dix == null ? null : r.aux.dix * 100, '#0f766e', 'alt'],
+    ['SqueezeMetrics DIX 暗池买盘比 (%)', r => r.values.dixPct ?? (r.aux.dix == null ? null : r.aux.dix * 100), '#0f766e', 'alt'],
+    ['DIX 吸筹参考 45%', () => 45, '#059669', 'alt', true],
+  ]},
+  leaders: {axes: {y: ['暗池买盘占比 (%)', 20, 75], alt: ['七巨头暗池总成交 ($B)']}, series: [
+    ['SPY 大盘暗池买盘比 (%)', r => r.aux.finra_darkpool?.spy_buy_pct ?? null, '#1e3a8a'],
+    ['七巨头 (Mag 7) 加权买盘比 (%)', r => r.aux.finra_darkpool?.mag7?.buy_pct ?? null, '#7c3aed'],
+    ['NVDA 暗池买盘比 (%)', r => r.aux.finra_darkpool?.nvda_buy_pct ?? null, '#dc2626'],
+    ['七巨头暗池总成交额 ($B)', r => r.aux.finra_darkpool?.mag7?.total_usd_b ?? null, '#0f766e', 'alt'],
+    ['机构吸筹线 45%', () => 45, '#059669', 'y', true],
   ]},
 };
 
@@ -469,7 +493,9 @@ function renderTrend() {
     },
   });
   $('trend-note').textContent = trend === 'dealer' ?
-    '点击任意交易日回放。Dealer Gamma 统一采用 SqueezeMetrics 同口径日频序列，SPX GEX 统一采用 SquawkFlow 全链结算 OI 序列。' :
+    '点击任意交易日回放。Dealer Gamma 采用 SqueezeMetrics 同口径序列，SPX GEX 采用 SquawkFlow 全链结算序列，DIX 为真实暗池买盘占比。' :
+    trend === 'leaders' ?
+    '点击任意交易日回放当日 9 大核心标的暗池账单。源自美国 FINRA Reg SHO 官方每日场外真实股数 × 收盘价。' :
     '点击图中任意交易日回放，也可使用上方日期控件。';
 }
 
@@ -524,6 +550,92 @@ function renderProvenance() {
   }
 }
 
+function renderDarkpoolLeaders(record) {
+  const tbody = $('dp-leader-rows');
+  if (!tbody) return;
+  const dp = record.aux?.finra_darkpool;
+  tbody.replaceChildren();
+  if (!dp || !dp.tickers) {
+    $('dp-asof-chip').textContent = 'FINRA 暂无';
+    setBadge($('dp-spread-badge'), '暗池明细待齐', 'slate');
+    $('dp-core-total').textContent = '—';
+    $('dp-core-sub').textContent = '买盘侧总额 —';
+    $('dp-etf-summary').textContent = '—';
+    $('dp-etf-sub').textContent = '暗池总成交 —';
+    $('dp-mag7-summary').textContent = '—';
+    $('dp-mag7-sub').textContent = '暗池总成交 —';
+    const tr = newElement('tr');
+    const td = newElement('td', '该交易日暂无 FINRA 场外成交明细（如美股休市日）。', 'text-slate-400 py-3');
+    td.colSpan = 7;
+    tr.append(td);
+    tbody.append(tr);
+    return;
+  }
+
+  $('dp-asof-chip').textContent = `FINRA · ${dp.as_of}`;
+  const spread = dp.spread_vs_spy_pct;
+  if (Number.isFinite(spread)) {
+    const sign = spread > 0 ? '+' : '';
+    const tone = spread <= -8 ? 'red' : spread <= -3 ? 'amber' : spread >= 2 ? 'green' : 'blue';
+    const desc = spread <= -8 ? '指数稳 · 龙头明显派发' : spread <= -3 ? '龙头买盘弱于大盘' : spread >= 2 ? '大资金优先吸筹龙头' : '指数与龙头大体同步';
+    setBadge($('dp-spread-badge'), `龙头−SPY 剪刀差 ${sign}${format(spread, 1)}% · ${desc}`, tone);
+  } else {
+    setBadge($('dp-spread-badge'), '剪刀差待齐', 'slate');
+  }
+
+  $('dp-core-total').textContent = Number.isFinite(dp.core9_total_usd_b) ? `$${format(dp.core9_total_usd_b, 2)} B` : '—';
+  $('dp-core-sub').textContent = Number.isFinite(dp.core9_buy_usd_b) ? `买盘侧总额 $${format(dp.core9_buy_usd_b, 2)} B` : '买盘侧总额 —';
+
+  const etf = dp.etf || {};
+  $('dp-etf-summary').textContent = Number.isFinite(etf.buy_pct) ? `买盘比 ${format(etf.buy_pct, 1)}%` : '—';
+  $('dp-etf-sub').textContent = Number.isFinite(etf.total_usd_b)
+    ? `暗池成交 $${format(etf.total_usd_b, 2)} B（买盘侧 $${format(etf.buy_usd_b, 2)} B）` : '暗池总成交 —';
+
+  const mag7 = dp.mag7 || {};
+  $('dp-mag7-summary').textContent = Number.isFinite(mag7.buy_pct) ? `买盘比 ${format(mag7.buy_pct, 1)}%` : '—';
+  $('dp-mag7-sub').textContent = Number.isFinite(mag7.total_usd_b)
+    ? `暗池成交 $${format(mag7.total_usd_b, 2)} B（买盘侧 $${format(mag7.buy_usd_b, 2)} B）` : '暗池总成交 —';
+
+  const entries = Object.values(dp.tickers);
+  const etfs = entries.filter(r => r.group === 'etf').sort((a, b) => (b.total_usd_b || 0) - (a.total_usd_b || 0));
+  const leaders = entries.filter(r => r.group !== 'etf').sort((a, b) => (b.total_usd_b || 0) - (a.total_usd_b || 0));
+
+  for (const item of [...etfs, ...leaders]) {
+    const tr = newElement('tr');
+    const symCell = newElement('td');
+    symCell.append(newElement('strong', item.symbol, 'font-bold text-slate-900'));
+    const grpCell = newElement('td', item.group === 'etf' ? '大盘 ETF' : '七巨头龙头',
+      item.group === 'etf' ? 'text-blue-900 font-medium' : 'text-slate-600');
+    const priceCell = newElement('td', Number.isFinite(item.price) ? `$${format(item.price, 2)}` : '—', 'tabular-nums');
+    const totCell = newElement('td', Number.isFinite(item.total_usd_b) ? `$${format(item.total_usd_b, 2)} B` : '—', 'tabular-nums font-semibold');
+    const buyCell = newElement('td', Number.isFinite(item.buy_usd_b) ? `$${format(item.buy_usd_b, 2)} B` : '—', 'tabular-nums');
+
+    const ratioCell = newElement('td');
+    const pct = item.buy_pct;
+    const barColor = pct >= 45 ? 'bg-emerald-600' : pct < 36 ? 'bg-red-600' : 'bg-amber-500';
+    const wrap = newElement('div', undefined, 'flex items-center gap-2');
+    const numSpan = newElement('span', `${format(pct, 1)}%`, 'tabular-nums font-bold w-12 shrink-0');
+    const track = newElement('div', undefined, 'relative flex-1 h-2.5 bg-slate-100 border border-slate-200 rounded overflow-hidden');
+    const fill = newElement('div', undefined, `h-full ${barColor}`);
+    fill.style.width = `${clamp(pct, 0, 100)}%`;
+    const ref45 = newElement('div', undefined, 'absolute inset-y-0 border-l border-slate-800/70');
+    ref45.style.left = '45%';
+    ref45.title = '45% 机构吸筹参考线';
+    track.append(fill, ref45);
+    wrap.append(numSpan, track);
+    ratioCell.append(wrap);
+
+    const statusCell = newElement('td');
+    const stBadge = newElement('span');
+    const [stLabel, stTone] = pct >= 46 ? ['机构吸筹', 'green'] : pct < 36 ? ['卖方派发', 'red'] : pct < 41 ? ['买盘偏弱', 'amber'] : ['多空均衡', 'slate'];
+    setBadge(stBadge, stLabel, stTone);
+    statusCell.append(stBadge);
+
+    tr.append(symCell, grpCell, priceCell, totCell, buyCell, ratioCell, statusCell);
+    tbody.append(tr);
+  }
+}
+
 function render() {
   const signature = JSON.stringify(dashboard.history);
   if (signature !== historySignature) {
@@ -535,6 +647,7 @@ function render() {
   renderReplay(currentRecord);
   renderIndicators(currentRecord);
   renderCoreCharts(currentRecord);
+  renderDarkpoolLeaders(currentRecord);
   renderChecklists(currentRecord.values);
   renderTrend();
   if ($('provenance-dialog').open) renderProvenance();

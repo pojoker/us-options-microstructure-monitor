@@ -90,7 +90,7 @@ class ApiTests(unittest.TestCase):
             {"date": "../invalid", "clear": True},
             {"date": PRIOR, "values": {"unknown": 22}},
             {"date": PRIOR, "values": {"vix": -1}},
-            {"date": PRIOR, "values": {"netDelta": 151}},
+            {"date": PRIOR, "values": {"dixPct": 101}},
             {"date": PRIOR, "values": {"nvda": True}},
             {"date": PRIOR, "values": {"nvda": float("nan")}},
             {"date": PRIOR, "values": {"nvda": 10 ** 500}},

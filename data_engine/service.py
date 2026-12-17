@@ -9,7 +9,10 @@ from threading import Event, Lock, Thread
 from .options_bs import NOTE as CHAIN_NOTE
 from .options_bs import fetch_chain
 from .scoring import INDICATORS, assess, clamp
-from .sources import CBOE_PCR, ET, SQUAWK_DOCS, SQUEEZE_CSV, PublicSources, provenance, source_status
+from .sources import (
+    CBOE_PCR, DARKPOOL_ETFS, DARKPOOL_MAG7, DARKPOOL_TICKERS, ET, FINRA_DOCS,
+    SQUAWK_DOCS, SQUEEZE_CSV, PublicSources, provenance, source_status,
+)
 from .storage import date_key
 
 QUOTE_TTL = 60
@@ -18,11 +21,11 @@ HISTORY_TTL = 1800
 BACKFILL_DAYS = 45
 RATIO_INPUTS = {"vixVxv": ("vix", "vix3m"), "vix9dVix": ("vix9d", "vix"),
                 "vixeqVix": ("vixeq", "vix")}
-CHAIN_FIELDS = {"dealerGamma": "bs_dealer_gamma_b", "spxGex": "bs_notional_gex_b",
-                "netDelta": "bs_net_delta_index"}
+CHAIN_FIELDS = ("dealerGamma", "spxGex", "dixPct")
 AUX_FIELDS = ("spx", "dix", "vix9d", "vix3m", "vixeq", "live_spx_pcr", "bs_raw",
               "squeezemetrics_gex", "squeezemetrics_dix", "squeezemetrics_gex_pct15y",
-              "squeezemetrics_gex_min15y_b", "squawkflow_gex", "official_spx_pcr", "spx_return_pct")
+              "squeezemetrics_gex_min15y_b", "squawkflow_gex", "finra_darkpool",
+              "official_spx_pcr", "spx_return_pct")
 LOG = logging.getLogger(__name__)
 
 
@@ -77,10 +80,82 @@ def ratio(record, output, lhs, rhs):
                    f'分子 {numerator:g} @ {a}；分母 {denominator:g} @ {b}，时标取较早者。'))
 
 
-def historical_delta(dix, dealer_gamma, spx_return_pct, pc_index, pc_equity):
-    """Inputs are DIX fraction, $B/1%, SPX percentage points, and P/C ratios."""
-    return round(clamp(800 * (dix - .45) + 5 * dealer_gamma + 12 * spx_return_pct
-                       - 45 * (pc_index - 1.15) - 60 * (pc_equity - .65), -150, 150), 2)
+def compute_darkpool_breakdown(day, tickers, prices):
+    if not tickers:
+        return None
+    items = {}
+    for sym in DARKPOOL_TICKERS:
+        raw = tickers.get(sym)
+        if not raw or not raw.get("total_vol"):
+            continue
+        sv, tv = raw["short_vol"], raw["total_vol"]
+        price = prices.get(sym)
+        buy_pct = round(100 * sv / tv, 2)
+        total_b = round(tv * price / 1e9, 3) if price else None
+        buy_b = round(sv * price / 1e9, 3) if price else None
+        items[sym] = {
+            "symbol": sym,
+            "group": "etf" if sym in DARKPOOL_ETFS else "mag7",
+            "price": round(price, 2) if price else None,
+            "short_vol": sv,
+            "total_vol": tv,
+            "buy_pct": buy_pct,
+            "total_usd_b": total_b,
+            "buy_usd_b": buy_b,
+        }
+    if not items:
+        return None
+
+    def summarize(group_syms):
+        rows = [items[s] for s in group_syms if s in items]
+        if not rows:
+            return None
+        if all(r["total_usd_b"] is not None for r in rows):
+            tot_b = sum(r["total_usd_b"] for r in rows)
+            buy_b = sum(r["buy_usd_b"] for r in rows)
+            pct = round(100 * buy_b / tot_b, 2) if tot_b > 0 else None
+            return {"total_usd_b": round(tot_b, 2), "buy_usd_b": round(buy_b, 2), "buy_pct": pct, "weighted": "usd"}
+        tot_v = sum(r["total_vol"] for r in rows)
+        buy_v = sum(r["short_vol"] for r in rows)
+        return {"total_usd_b": None, "buy_usd_b": None, "buy_pct": round(100 * buy_v / tot_v, 2) if tot_v else None, "weighted": "shares"}
+
+    etf_agg = summarize(DARKPOOL_ETFS)
+    mag7_agg = summarize(DARKPOOL_MAG7)
+    spy_pct = items.get("SPY", {}).get("buy_pct")
+    mag7_pct = mag7_agg["buy_pct"] if mag7_agg else None
+    spread = round(mag7_pct - spy_pct, 2) if mag7_pct is not None and spy_pct is not None else None
+    core_tot = (round((etf_agg["total_usd_b"] or 0) + (mag7_agg["total_usd_b"] or 0), 2)
+                if etf_agg and mag7_agg and etf_agg["total_usd_b"] is not None and mag7_agg["total_usd_b"] is not None
+                else None)
+    core_buy = (round((etf_agg["buy_usd_b"] or 0) + (mag7_agg["buy_usd_b"] or 0), 2)
+                if etf_agg and mag7_agg and etf_agg["buy_usd_b"] is not None and mag7_agg["buy_usd_b"] is not None
+                else None)
+    return {
+        "as_of": day,
+        "core9_total_usd_b": core_tot,
+        "core9_buy_usd_b": core_buy,
+        "etf": etf_agg,
+        "mag7": mag7_agg,
+        "spy_buy_pct": spy_pct,
+        "qqq_buy_pct": items.get("QQQ", {}).get("buy_pct"),
+        "nvda_buy_pct": items.get("NVDA", {}).get("buy_pct"),
+        "spread_vs_spy_pct": spread,
+        "tickers": items,
+    }
+
+
+def finra_darkpool_meta(day, dp):
+    tot = dp.get("core9_total_usd_b")
+    mag7 = (dp.get("mag7") or {}).get("buy_pct")
+    spy = dp.get("spy_buy_pct")
+    extra = f"核心9标的暗池成交 ${tot:.1f}B · SPY {spy:.1f}% vs 七巨头 {mag7:.1f}%" if tot and mag7 and spy else f"交易日 {day}"
+    return provenance(
+        "FINRA Reg SHO · 官方每日场外/暗池成交账本",
+        "eod_official",
+        day,
+        f"美国金融业监管局 CNMS 每日真实暗池卖空发货股数 × 收盘价（{extra}）。",
+        FINRA_DOCS,
+    )
 
 
 def squawk_exposure_meta(day, sq):
@@ -125,19 +200,23 @@ def public_exposure(record):
             "SqueezeMetrics 换算估算 (Fallback)", "model_proxy", day,
             "SquawkFlow 缺失时的回退估算：每 1% Gamma 的 10 倍线性敞口。", SQUEEZE_CSV))
 
-    if gamma is not None:
-        inputs = (record["aux"].get("dix"), gamma, record["aux"].get("spx_return_pct"),
-                  record["values"].get("pcIndex"), record["values"].get("pcEquity"))
-        if all(value is not None for value in inputs):
-            result["netDelta"] = (historical_delta(*inputs), provenance(
-                "公开模型代理估算 (Proxy)", "model_proxy", day,
-                "公开日频代理指数（截断至 ±150，非交易所真实做市商对冲流）：800×(DIX−.45) + 5×Gamma + 12×SPX日涨跌幅(%) "
-                "− 45×(指数P/C−1.15) − 60×(个股P/C−.65)。"))
+    dix = record["aux"].get("squeezemetrics_dix")
+    if dix is not None:
+        dix_meta = record["aux_provenance"].get("squeezemetrics_dix") or provenance(
+            "SqueezeMetrics · DIX", "eod_official", day, "公开日频序列", SQUEEZE_CSV)
+        dp = record["aux"].get("finra_darkpool") or {}
+        dp_note = (f"；同日 FINRA 核心池（SPY+QQQ+七巨头）真实暗池成交 ${dp['core9_total_usd_b']:.1f}B"
+                   if dp.get("core9_total_usd_b") is not None else "")
+        result["dixPct"] = (round(dix * 100, 2), {
+            **dix_meta,
+            "note": f"SqueezeMetrics 官方标普500美元加权暗池机构买盘占比（100% 监管成交聚合，中枢 ~44–45%{dp_note}）。",
+        })
     return result
 
 
-def build_daily(series, pcr, dates, squawk=None):
+def build_daily(series, pcr, dates, squawk=None, finra=None):
     squawk = squawk or {}
+    finra = finra or {}
     spx, _ = series["spx"]
     squeeze_rows = series["squeeze"][0]
     combined_spx = {d: row["price"] for d, row in squeeze_rows.items() if row.get("price") is not None} | dict(spx)
@@ -148,7 +227,7 @@ def build_daily(series, pcr, dates, squawk=None):
         record = empty_record(day)
         record["finalized"] = True
         for key, (rows, meta) in series.items():
-            if key not in ("squeeze", "_fallbacks") and day in rows:
+            if key not in ("squeeze", "_fallbacks") and not key.startswith("dp_") and day in rows:
                 put(record, key, rows[day], {**meta, "as_of": day})
         for key, (fb_rows, fb_meta) in series.get("_fallbacks", ({}, {}))[0].items():
             if day in fb_rows and observation(record, key)[0] is None:
@@ -167,6 +246,14 @@ def build_daily(series, pcr, dates, squawk=None):
         put(record, "squeezemetrics_gex_min15y_b", squeeze.get("gex_min15y_b"), squeeze_meta)
         if day in squawk:
             put(record, "squawkflow_gex", squawk[day], squawk_exposure_meta(day, squawk[day]))
+        if day in finra:
+            day_prices = {"NVDA": series.get("nvda", ({},))[0].get(day)}
+            for sym in DARKPOOL_TICKERS:
+                if sym != "NVDA":
+                    day_prices[sym] = series.get(f"dp_{sym.lower()}", ({},))[0].get(day)
+            dp_breakdown = compute_darkpool_breakdown(day, finra[day], day_prices)
+            if dp_breakdown:
+                put(record, "finra_darkpool", dp_breakdown, finra_darkpool_meta(day, dp_breakdown))
         if observation(record, "spx")[0] is None and squeeze.get("price") is not None:
             put(record, "spx", squeeze["price"],
                 provenance("SqueezeMetrics · SPX 收盘 (Fallback)", "eod_vendor", day,
@@ -197,6 +284,12 @@ def merge_daily(old, new):
     chain = new["aux"].get("bs_raw")
     stored_chain = record["aux"].get("bs_raw")
     # Clean any legacy bs_chain_live overwrites on core CHAIN_FIELDS so historical rulers stay 100% consistent.
+    # Purge retired synthetic netDelta key from stored snapshots on upgrade.
+    record["values"].pop("netDelta", None)
+    record["provenance"].pop("netDelta", None)
+    for key in INDICATORS:
+        record["values"].setdefault(key, None)
+        record["provenance"].setdefault(key, provenance("暂无数据", "unavailable", None, "等待公开数据源"))
     for key in CHAIN_FIELDS:
         if record["provenance"].get(key, {}).get("cadence") == "bs_chain_live":
             record["values"][key] = None
@@ -282,14 +375,29 @@ class DashboardService:
             today_iso = et.date().isoformat()
             squawk_dates = sorted(set(dates) | ({today_iso} if et.weekday() < 5 else set()))
             squawk, squawk_report = squawk_fn(squawk_dates, now) if squawk_fn else ({}, {})
-            rows = self.storage.upsert(build_daily(series, pcr, dates, squawk), merge_daily)
-            if today_iso in squawk and today_iso not in dates:
+            finra_fn = getattr(self.sources, "finra_darkpool", None)
+            finra_dates = sorted(set(dates) | ({today_iso} if et.weekday() < 5 else set()))
+            finra, finra_report = finra_fn(finra_dates, now) if finra_fn else ({}, {})
+            rows = self.storage.upsert(build_daily(series, pcr, dates, squawk, finra), merge_daily)
+            if (today_iso in squawk or today_iso in finra) and today_iso not in dates:
                 today_rec = empty_record(today_iso)
-                put(today_rec, "squawkflow_gex", squawk[today_iso], squawk_exposure_meta(today_iso, squawk[today_iso]))
-                put(today_rec, "spxGex", squawk[today_iso]["net_gex_b"], squawk_exposure_meta(today_iso, squawk[today_iso]))
+                if today_iso in squawk:
+                    put(today_rec, "squawkflow_gex", squawk[today_iso], squawk_exposure_meta(today_iso, squawk[today_iso]))
+                    put(today_rec, "spxGex", squawk[today_iso]["net_gex_b"], squawk_exposure_meta(today_iso, squawk[today_iso]))
+                if today_iso in finra:
+                    with self.state_lock:
+                        q_map = self.quotes.copy()
+                    today_prices = {"NVDA": q_map.get("nvda", {}).get("value") or series.get("nvda", ({},))[0].get(today_iso)}
+                    for sym in DARKPOOL_TICKERS:
+                        if sym != "NVDA":
+                            q_key = f"dp_{sym.lower()}"
+                            today_prices[sym] = q_map.get(q_key, {}).get("value") or series.get(q_key, ({},))[0].get(today_iso)
+                    dp_today = compute_darkpool_breakdown(today_iso, finra[today_iso], today_prices)
+                    if dp_today:
+                        put(today_rec, "finra_darkpool", dp_today, finra_darkpool_meta(today_iso, dp_today))
                 self.storage.upsert([today_rec], merge_daily)
             self.checked["history"] = time.monotonic()
-            self._update_status("history", report | pcr_report | squawk_report)
+            self._update_status("history", report | pcr_report | squawk_report | finra_report)
             return rows
 
     def refresh_quotes(self, force=False):
@@ -396,7 +504,7 @@ class DashboardService:
 
         if et.weekday() < 5 and clock_time(9, 30) <= et.time() < clock_time(16):
             for key, quote in usable.items():
-                if now - datetime.fromisoformat(quote["as_of"]) > timedelta(minutes=35):
+                if key.startswith("dp_") or now - datetime.fromisoformat(quote["as_of"]) > timedelta(minutes=35):
                     continue
                 put(record, key, quote["value"], {k: v for k, v in quote.items() if k != "value"})
             for key, (lhs, rhs) in RATIO_INPUTS.items():
@@ -404,6 +512,8 @@ class DashboardService:
         elif et.weekday() < 5 and et.time() >= clock_time(16):
             updated_close = False
             for key, quote in usable.items():
+                if key.startswith("dp_"):
+                    continue
                 _, current_meta = observation(record, key)
                 if ((current_meta or {}).get("as_of") or "")[:10] < today:
                     put(record, key, quote["value"], {k: v for k, v in quote.items() if k != "value"})
@@ -419,6 +529,9 @@ class DashboardService:
                 sq_meta = squawk_exposure_meta(day, sq_today)
                 put(record, "squawkflow_gex", sq_today, sq_meta)
                 put(record, "spxGex", sq_today["net_gex_b"], sq_meta)
+            dp_today = today_snap.get("aux", {}).get("finra_darkpool")
+            if isinstance(dp_today, dict) and dp_today.get("tickers"):
+                put(record, "finra_darkpool", dp_today, finra_darkpool_meta(day, dp_today))
             if not chain:
                 chain = today_snap.get("aux", {}).get("bs_raw")
             if chain and datetime.fromisoformat(chain["as_of"]).astimezone(ET).date() == et.date():
@@ -501,7 +614,7 @@ class DashboardService:
                     raise ValueError(f"Expected a finite numeric value for {key}")
                 if key not in CHAIN_FIELDS and value < 0 or key in ("vix", *RATIO_INPUTS) and value <= 0:
                     raise ValueError(f"Out-of-range value for {key}")
-                if key == "netDelta" and abs(value) > 150:
-                    raise ValueError("netDelta must be between -150 and 150")
+                if key == "dixPct" and not (0 <= value <= 100):
+                    raise ValueError("dixPct must be between 0 and 100")
         self.storage.change_override(day, values)
         return self.dashboard()

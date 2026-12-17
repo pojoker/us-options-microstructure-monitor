@@ -46,6 +46,7 @@ class Storage:
         self.overrides_file = self.directory / "overrides.json"
         self.pcr_file = self.directory / "cboe_pcr_cache.json"
         self.squawk_file = self.directory / "squawkflow_gex_cache.json"
+        self.finra_file = self.directory / "finra_darkpool_cache.json"
 
     @contextmanager
     def transaction(self):
@@ -125,3 +126,16 @@ class Storage:
                 if entry.get("values") or not cache.get(day, {}).get("values"):
                     cache[day] = entry
             json_write(self.squawk_file, cache)
+
+    def finra_cache(self):
+        return json_read(self.finra_file)
+
+    def update_finra_cache(self, entries):
+        if not entries:
+            return
+        with self.transaction():
+            cache = self.finra_cache()
+            for day, entry in entries.items():
+                if entry.get("tickers") or not cache.get(day, {}).get("tickers"):
+                    cache[day] = entry
+            json_write(self.finra_file, cache)

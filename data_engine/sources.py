@@ -22,14 +22,25 @@ SQUAWK_HISTORICAL = "https://api.squawkflow.com/api/v1/gex/spx/historical?date={
 SQUAWK_ARCHIVE = "https://raw.githubusercontent.com/dhawalc/spx-gamma-levels/main/data/daily/{}.json"
 SQUAWK_ARCHIVE_END = "2026-12-11"
 SQUAWK_DOCS = "https://squawkflow.com/docs"
+FINRA_REGSHO = "https://cdn.finra.org/equity/regsho/daily/CNMSshvol{}.txt"
+FINRA_DOCS = "https://www.finra.org/finra-data/browse-catalog/short-sale-volume-data/daily-short-sale-volume-files"
+DARKPOOL_ETFS = ("SPY", "QQQ")
+DARKPOOL_MAG7 = ("NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "TSLA")
+DARKPOOL_TICKERS = DARKPOOL_ETFS + DARKPOOL_MAG7
 CBOE_SERIES = {
     "vix": ("VIX", "CLOSE"), "vvix": ("VVIX", "VVIX"),
     "vix3m": ("VIX3M", "CLOSE"), "vix9d": ("VIX9D", "CLOSE"),
     "skew": ("SKEW", "SKEW"), "dspx": ("DSPX", "DSPX"),
     "vixeq": ("VIXEQ", "VIXEQ"),
 }
-PRICE_TICKERS = {"nvda": "NVDA", "spx": "^GSPC"}
-LIVE_TICKERS = {key: "^" + value[0] for key, value in CBOE_SERIES.items() if key != "skew"} | PRICE_TICKERS
+PRICE_TICKERS = {"nvda": "NVDA", "spx": "^GSPC"} | {
+    f"dp_{sym.lower()}": sym for sym in DARKPOOL_TICKERS if sym != "NVDA"
+}
+LIVE_TICKERS = (
+    {key: "^" + value[0] for key, value in CBOE_SERIES.items() if key != "skew"}
+    | {"nvda": "NVDA", "spx": "^GSPC"}
+    | {f"dp_{sym.lower()}": sym for sym in DARKPOOL_TICKERS if sym != "NVDA"}
+)
 PCR_NAMES = {
     "EQUITY PUT/CALL RATIO": "pcEquity",
     "TOTAL PUT/CALL RATIO": "pcTotal",
@@ -145,6 +156,26 @@ def parse_squawk_payload(payload, expected_day):
             "source_kind": "squawkflow_archive",
         }
     raise ValueError("unrecognized SquawkFlow payload")
+
+
+def parse_finra_regsho(text, expected_day):
+    compact_day = expected_day.replace("-", "")
+    tracked = set(DARKPOOL_TICKERS)
+    tickers = {}
+    for line in text.splitlines():
+        parts = line.split("|")
+        if len(parts) < 5 or parts[0] != compact_day:
+            continue
+        sym = parts[1].strip()
+        if sym not in tracked:
+            continue
+        sv = number(parts[2])
+        tv = number(parts[4])
+        if sv is not None and tv is not None and tv > 0 and sv >= 0:
+            tickers[sym] = {"short_vol": round(sv, 2), "total_vol": round(tv, 2)}
+    if len(tickers) < 5:
+        raise ValueError(f"FINRA RegSHO missing core tickers for {expected_day} (found {len(tickers)})")
+    return tickers
 
 
 def yahoo_closes(ticker, **parameters):
@@ -369,6 +400,49 @@ class PublicSources:
         status = source_status("partial" if failed else "ok", max(available, default=None),
                                f"{len(available)}/{len(dates)} dates" + (f"; missing: {', '.join(failed)}" if failed else ""))
         return available, {"daily.squawk_gex": status}
+
+    def finra_darkpool(self, dates, now):
+        cache = self.storage.finra_cache()
+        et_now = now.astimezone(ET)
+        today_iso = et_now.date().isoformat()
+
+        def needs_fetch(day):
+            entry = cache.get(day, {})
+            if entry.get("tickers"):
+                return False
+            if day == today_iso and et_now.hour < 17:
+                return False
+            attempted = entry.get("checked_at")
+            if not attempted:
+                return True
+            cooldown = (timedelta(days=2)
+                        if entry.get("status") == "not_published" and (et_now.date() - date.fromisoformat(day)).days > 4
+                        else timedelta(minutes=30))
+            return now - datetime.fromisoformat(attempted) >= cooldown
+
+        pending = [day for day in sorted(set(dates)) if needs_fetch(day)]
+
+        def fetch(day):
+            url = FINRA_REGSHO.format(day.replace("-", ""))
+            try:
+                tickers = parse_finra_regsho(fetch_text(url), day)
+                return day, {"tickers": tickers, "status": "ok", "checked_at": now.isoformat()}
+            except HTTPError as exc:
+                st = "not_published" if exc.code in {403, 404} else "unavailable"
+                return day, {"status": st, "detail": f"HTTP {exc.code}", "checked_at": now.isoformat()}
+            except Exception as exc:
+                return day, {"status": "unavailable", "detail": str(exc), "checked_at": now.isoformat()}
+
+        if pending:
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                entries = dict(executor.map(fetch, pending))
+            self.storage.update_finra_cache(entries)
+            cache.update(entries)
+        available = {day: cache[day]["tickers"] for day in dates if cache.get(day, {}).get("tickers")}
+        failed = [day for day in dates if day not in available]
+        status = source_status("partial" if failed else "ok", max(available, default=None),
+                               f"{len(available)}/{len(dates)} dates" + (f"; missing: {', '.join(failed)}" if failed else ""))
+        return available, {"daily.finra_darkpool": status}
 
     def quotes(self):
         def fetch(key, ticker):

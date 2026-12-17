@@ -11,9 +11,10 @@ from urllib.error import HTTPError
 
 from data_engine.options_bs import MIN_T, aggregate_chains, greeks, select_expirations
 from data_engine.scoring import INDICATORS, compute_stress_index, detect_regime
-from data_engine.service import DashboardService, empty_record, merge_daily, historical_delta
+from data_engine.service import DashboardService, compute_darkpool_breakdown, empty_record, merge_daily
 from data_engine.sources import (
-    CBOE_SERIES, LIVE_TICKERS, PublicSources, cboe_history, parse_squawk_payload, provenance, squeeze_history,
+    CBOE_SERIES, DARKPOOL_TICKERS, LIVE_TICKERS, PublicSources, cboe_history,
+    parse_finra_regsho, parse_squawk_payload, provenance, squeeze_history,
 )
 from data_engine.storage import Storage
 
@@ -45,6 +46,9 @@ class FakeSources:
         series = {key: ({day: value}, official) for key, value in raw.items()}
         series["spx"] = ({PREVIOUS: 7000, PRIOR: 7100, day: 7200}, close)
         series["nvda"] = ({day: 170}, close)
+        for sym in DARKPOOL_TICKERS:
+            if sym != "NVDA":
+                series[f"dp_{sym.lower()}"] = ({day: 200.0}, close)
         series["squeeze"] = ({day: dict(gex=1_230_000_000, dix=.42, price=7200,
                                         gex_pct15y=35.0, gex_min15y_b=-7.5, gex_obs15y=3930)}, {})
         return series, {"daily.vix": {"status": "ok"}}
@@ -60,17 +64,25 @@ class FakeSources:
             for day in dates
         }, {"daily.squawk_gex": {"status": "ok"}}
 
+    def finra_darkpool(self, dates, now):
+        sample = {sym: {"short_vol": 4_500_000.0 if sym in ("SPY", "QQQ") else 3_000_000.0,
+                        "total_vol": 10_000_000.0} for sym in DARKPOOL_TICKERS}
+        return {day: sample for day in dates}, {"daily.finra_darkpool": {"status": "ok"}}
+
     def quotes(self):
         self.quote_calls += 1
         values = dict(vix=27, vvix=119, vix3m=26, vix9d=28, dspx=41, vixeq=48, nvda=171, spx=7140)
+        for sym in DARKPOOL_TICKERS:
+            if sym != "NVDA":
+                values[f"dp_{sym.lower()}"] = 201.0
         meta = provenance("Yahoo", "live_intraday", NOW.isoformat())
         return {key: {"value": values[key], **meta} for key in LIVE_TICKERS}, {}
 
 
 class ScoringTests(unittest.TestCase):
     def test_all_reference_presets(self):
-        reference = (Path(__file__).resolve().parents[1] / "reference" / "original_dashboard.html").read_text()
-        presets = reference.split("const SCENARIOS = {", 1)[1].split("const INDICATOR_GROUPS", 1)[0]
+        monitor_js = (Path(__file__).resolve().parents[1] / "web" / "monitor.js").read_text(encoding="utf-8")
+        presets = monitor_js.split("const SCENARIOS = {", 1)[1].split("const INDICATOR_GROUPS", 1)[0]
         extracted = re.findall(r"values:\s*\{([^}]+)\}", presets)
         self.assertEqual(len(extracted), 5)
         for contents, expected in zip(extracted, ((71, 3, False), (1, 1, False), (26, 2, False),
@@ -80,12 +92,21 @@ class ScoringTests(unittest.TestCase):
             self.assertEqual((compute_stress_index(values), regime["stage"], regime["macroDefense"]), expected)
             self.assertEqual(set(values), set(INDICATORS))
 
-    def test_missing_and_reference_thresholds(self):
+    def test_missing_and_finra_darkpool_breakdown(self):
         self.assertIsNone(compute_stress_index({}))
         self.assertIsNone(detect_regime(dict(vix=30)))
-        self.assertEqual(historical_delta(.45, 0, 0, 1.15, .65), 0)
-        self.assertEqual(historical_delta(.7, 20, 4, .5, .5), 150)
-        self.assertEqual(historical_delta(.2, -20, -4, 1.9, 1.2), -150)
+        raw_txt = "\n".join(
+            ["Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market"]
+            + [f"20261216|{sym}|{'5000000' if sym in ('SPY', 'QQQ') else '2500000'}|0|10000000|B,Q,N"
+               for sym in DARKPOOL_TICKERS]
+        )
+        parsed = parse_finra_regsho(raw_txt, "2026-12-16")
+        self.assertEqual(len(parsed), 9)
+        breakdown = compute_darkpool_breakdown("2026-12-16", parsed, {sym: 100.0 for sym in DARKPOOL_TICKERS})
+        self.assertEqual(breakdown["etf"]["buy_pct"], 50.0)
+        self.assertEqual(breakdown["mag7"]["buy_pct"], 25.0)
+        self.assertEqual(breakdown["spread_vs_spy_pct"], -25.0)
+        self.assertEqual(breakdown["core9_total_usd_b"], 9.0)
 
 
 class OptionsTests(unittest.TestCase):
@@ -260,8 +281,10 @@ class ServiceTests(unittest.TestCase):
         self.assertIsNone(row["aux"]["bs_raw"])
         self.assertEqual(row["values"]["dealerGamma"], 1.23)
         self.assertEqual(row["values"]["spxGex"], -88.4)
+        self.assertEqual(row["values"]["dixPct"], 42.0)
         self.assertEqual(row["provenance"]["spxGex"]["cadence"], "eod_official")
-        self.assertEqual(row["provenance"]["netDelta"]["cadence"], "model_proxy")
+        self.assertEqual(row["provenance"]["dixPct"]["cadence"], "eod_official")
+        self.assertEqual(row["aux"]["finra_darkpool"]["spread_vs_spy_pct"], -15.0)
         self.assertEqual(row["values"]["vixVxv"], 26 / 25)
 
     def test_intraday_overlay_and_ttl(self):
@@ -332,7 +355,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(payload["overrides"], {TODAY: {"dealerGamma": -8.9}})
         self.assertEqual(payload["live"]["provenance"]["dealerGamma"]["cadence"], "manual")
         self.assertEqual(payload["history"][-1]["values"]["dealerGamma"], 1.23)
-        self.service.override({"date": PRIOR, "values": {"dealerGamma": -7, "netDelta": -20}})
+        self.service.override({"date": PRIOR, "values": {"dealerGamma": -7, "dixPct": 41.5}})
         result = self.service.override({"date": PRIOR, "values": {"dealerGamma": None}})
         self.assertEqual(result["history"][-1]["values"]["dealerGamma"], 1.23)
         self.assertTrue(result["history"][-1]["has_override"])
@@ -404,6 +427,7 @@ class ServiceTests(unittest.TestCase):
         with (
             patch.object(pub, "put_call", side_effect=self.source.put_call),
             patch.object(pub, "squawk_gex", side_effect=self.source.squawk_gex),
+            patch.object(pub, "finra_darkpool", side_effect=self.source.finra_darkpool),
             patch("data_engine.sources.fetch_text", side_effect=partial_cboe),
             patch("data_engine.sources.yahoo_history", side_effect=yahoo_mock),
         ):
