@@ -362,7 +362,7 @@
             暗池微观结构拆解：大盘 ETF（SPY / QQQ）vs 美股七巨头龙头（FINRA 官方实盘账本）
           </h2>
           <p class="text-[11px] text-slate-500 mt-0.5">
-            源自美国金融业监管局（FINRA Reg SHO）每日场外真实股数 × 收盘价 · 买盘侧占比 = 暗池做市商卖空发货量 ÷ 暗池总成交量（随顶部历史回放日期同步切换）
+            源自美国 FINRA 官方每日场外真实股数 × 收盘价 · 进度条黑竖线 = <strong>该股自身近 45 日平日中位数</strong>（红/绿阴影区 = 今日较自身常态的失血或吸筹偏离）
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2 shrink-0">
@@ -371,34 +371,36 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
         <div class="bg-slate-50 border border-slate-200 rounded-md px-3.5 py-2.5">
           <div class="text-[11px] text-slate-500 font-medium">核心 9 标的暗池总成交额</div>
-          <div id="dp-core-total" class="text-base font-bold tabular-nums text-slate-900 mt-0.5">—</div>
+          <div id="dp-core-total" class="dp-stat-val tabular-nums mt-0.5">—</div>
           <div id="dp-core-sub" class="text-[11px] text-slate-500 mt-0.5">买盘侧总额 —</div>
         </div>
         <div class="bg-slate-50 border border-slate-200 rounded-md px-3.5 py-2.5">
           <div class="text-[11px] text-slate-500 font-medium">大盘基准池（SPY + QQQ）</div>
-          <div id="dp-etf-summary" class="text-base font-bold tabular-nums text-slate-900 mt-0.5">—</div>
+          <div id="dp-etf-summary" class="dp-stat-val tabular-nums mt-0.5">—</div>
           <div id="dp-etf-sub" class="text-[11px] text-slate-500 mt-0.5">暗池总成交 —</div>
         </div>
         <div class="bg-slate-50 border border-slate-200 rounded-md px-3.5 py-2.5">
           <div class="text-[11px] text-slate-500 font-medium">七巨头龙头池（Mag 7 美元加权）</div>
-          <div id="dp-mag7-summary" class="text-base font-bold tabular-nums text-slate-900 mt-0.5">—</div>
+          <div id="dp-mag7-summary" class="dp-stat-val tabular-nums mt-0.5">—</div>
           <div id="dp-mag7-sub" class="text-[11px] text-slate-500 mt-0.5">暗池总成交 —</div>
         </div>
       </div>
 
-      <div class="history-table-wrap">
-        <table class="compact-table">
+      <div class="dp-table-wrap">
+        <table class="dp-table">
           <thead>
             <tr>
               <th scope="col">标的</th>
               <th scope="col">类别</th>
-              <th scope="col">收盘参考价</th>
-              <th scope="col">暗池总成交额</th>
+              <th scope="col">收盘价</th>
+              <th scope="col">暗池总成交额（体量对比）</th>
               <th scope="col">买盘侧金额</th>
-              <th scope="col" style="min-width: 170px;">暗池买盘侧占比（45% 吸筹线）</th>
+              <th scope="col">买盘占比 vs 自身 45 日常态（黑线=自身常态）</th>
+              <th scope="col">45日常态</th>
+              <th scope="col">较常态偏离</th>
               <th scope="col">微观状态</th>
             </tr>
           </thead>

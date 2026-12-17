@@ -550,6 +550,31 @@ function renderProvenance() {
   }
 }
 
+function computeTickerMedians() {
+  const bySym = {};
+  for (const row of dashboard.history || []) {
+    const tickers = row.aux?.finra_darkpool?.tickers;
+    if (!tickers) continue;
+    for (const [sym, info] of Object.entries(tickers)) {
+      if (Number.isFinite(info?.buy_pct)) {
+        (bySym[sym] ||= []).push(info.buy_pct);
+      }
+    }
+  }
+  const medians = {};
+  for (const [sym, arr] of Object.entries(bySym)) {
+    const sorted = arr.slice().sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    medians[sym] = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+  return medians;
+}
+
+function scaleDpGauge(pct) {
+  // Map 15%..75% to 0%..100% so differences across 25%..60% stand out clearly
+  return clamp(((pct - 15) / 60) * 100, 2, 98);
+}
+
 function renderDarkpoolLeaders(record) {
   const tbody = $('dp-leader-rows');
   if (!tbody) return;
@@ -565,8 +590,8 @@ function renderDarkpoolLeaders(record) {
     $('dp-mag7-summary').textContent = '—';
     $('dp-mag7-sub').textContent = '暗池总成交 —';
     const tr = newElement('tr');
-    const td = newElement('td', '该交易日暂无 FINRA 场外成交明细（如美股休市日）。', 'text-slate-400 py-3');
-    td.colSpan = 7;
+    const td = newElement('td', '该交易日暂无 FINRA 场外成交明细（如美股休市日）。', 'text-slate-400 py-2');
+    td.colSpan = 9;
     tr.append(td);
     tbody.append(tr);
     return;
@@ -596,44 +621,81 @@ function renderDarkpoolLeaders(record) {
   $('dp-mag7-sub').textContent = Number.isFinite(mag7.total_usd_b)
     ? `暗池成交 $${format(mag7.total_usd_b, 2)} B（买盘侧 $${format(mag7.buy_usd_b, 2)} B）` : '暗池总成交 —';
 
+  const medians = computeTickerMedians();
   const entries = Object.values(dp.tickers);
+  const maxUsd = Math.max(1, ...entries.map(r => r.total_usd_b || 0));
   const etfs = entries.filter(r => r.group === 'etf').sort((a, b) => (b.total_usd_b || 0) - (a.total_usd_b || 0));
   const leaders = entries.filter(r => r.group !== 'etf').sort((a, b) => (b.total_usd_b || 0) - (a.total_usd_b || 0));
 
-  for (const item of [...etfs, ...leaders]) {
-    const tr = newElement('tr');
+  [...etfs, ...leaders].forEach((item, idx) => {
+    const tr = newElement('tr', undefined, idx === etfs.length ? 'dp-group-divider' : '');
     const symCell = newElement('td');
     symCell.append(newElement('strong', item.symbol, 'font-bold text-slate-900'));
     const grpCell = newElement('td', item.group === 'etf' ? '大盘 ETF' : '七巨头龙头',
-      item.group === 'etf' ? 'text-blue-900 font-medium' : 'text-slate-600');
+      item.group === 'etf' ? 'text-blue-900 font-semibold' : 'text-slate-600');
     const priceCell = newElement('td', Number.isFinite(item.price) ? `$${format(item.price, 2)}` : '—', 'tabular-nums');
-    const totCell = newElement('td', Number.isFinite(item.total_usd_b) ? `$${format(item.total_usd_b, 2)} B` : '—', 'tabular-nums font-semibold');
+
+    const totCell = newElement('td', undefined, 'dp-vol-cell tabular-nums');
+    const totLabel = newElement('div', Number.isFinite(item.total_usd_b) ? `$${format(item.total_usd_b, 2)} B` : '—', 'font-semibold text-slate-900');
+    const volTrack = newElement('div', undefined, 'dp-vol-bar');
+    const volFill = newElement('div', undefined, 'dp-vol-bar-fill');
+    volFill.style.width = `${Number.isFinite(item.total_usd_b) ? clamp((item.total_usd_b / maxUsd) * 100, 3, 100) : 0}%`;
+    if (item.group !== 'etf') volFill.style.background = '#475569';
+    volTrack.append(volFill);
+    totCell.append(totLabel, volTrack);
+
     const buyCell = newElement('td', Number.isFinite(item.buy_usd_b) ? `$${format(item.buy_usd_b, 2)} B` : '—', 'tabular-nums');
 
-    const ratioCell = newElement('td');
     const pct = item.buy_pct;
-    const barColor = pct >= 45 ? 'bg-emerald-600' : pct < 36 ? 'bg-red-600' : 'bg-amber-500';
-    const wrap = newElement('div', undefined, 'flex items-center gap-2');
-    const numSpan = newElement('span', `${format(pct, 1)}%`, 'tabular-nums font-bold w-12 shrink-0');
-    const track = newElement('div', undefined, 'relative flex-1 h-2.5 bg-slate-100 border border-slate-200 rounded overflow-hidden');
-    const fill = newElement('div', undefined, `h-full ${barColor}`);
-    fill.style.width = `${clamp(pct, 0, 100)}%`;
-    const ref45 = newElement('div', undefined, 'absolute inset-y-0 border-l border-slate-800/70');
-    ref45.style.left = '45%';
-    ref45.title = '45% 机构吸筹参考线';
-    track.append(fill, ref45);
-    wrap.append(numSpan, track);
-    ratioCell.append(wrap);
+    const med = Number.isFinite(medians[item.symbol]) ? medians[item.symbol] : 45.0;
+    const delta = pct - med;
+
+    const fillColor = delta >= 3.0 ? '#059669' : delta <= -8.0 ? '#dc2626' : delta <= -3.5 ? '#d97706' : '#3b82f6';
+    const gapColor = delta >= 0 ? 'rgba(16, 185, 129, 0.28)' : 'rgba(220, 38, 38, 0.24)';
+
+    const ratioCell = newElement('td', undefined, 'dp-gauge-cell');
+    const rowWrap = newElement('div', undefined, 'dp-gauge-row');
+    const numSpan = newElement('span', `${format(pct, 1)}%`, 'dp-pct-num tabular-nums');
+    const track = newElement('div', undefined, 'dp-gauge');
+    const fill = newElement('div', undefined, 'dp-gauge-fill');
+    const pctPos = scaleDpGauge(pct);
+    const medPos = scaleDpGauge(med);
+    fill.style.width = `${pctPos}%`;
+    fill.style.background = fillColor;
+
+    const gap = newElement('div', undefined, 'dp-gauge-gap');
+    gap.style.left = `${Math.min(pctPos, medPos)}%`;
+    gap.style.width = `${Math.abs(pctPos - medPos)}%`;
+    gap.style.background = gapColor;
+
+    const medMarker = newElement('div', undefined, 'dp-gauge-median');
+    medMarker.style.left = `${medPos}%`;
+    medMarker.title = `${item.symbol} 近45日常态中位数 ${format(med, 1)}%`;
+
+    track.append(fill, gap, medMarker);
+    rowWrap.append(numSpan, track);
+    ratioCell.append(rowWrap);
+
+    const medCell = newElement('td', `${format(med, 1)}%`, 'tabular-nums text-slate-500');
+    const deltaSign = delta > 0 ? '+' : '';
+    const deltaClass = delta >= 3.0 ? 'dp-delta-pos' : delta <= -8.0 ? 'dp-delta-neg-strong' : delta <= -3.5 ? 'dp-delta-neg-mild' : 'dp-delta-flat';
+    const deltaCell = newElement('td', `${deltaSign}${format(delta, 1)}%`, `tabular-nums ${deltaClass}`);
 
     const statusCell = newElement('td');
     const stBadge = newElement('span');
-    const [stLabel, stTone] = pct >= 46 ? ['机构吸筹', 'green'] : pct < 36 ? ['卖方派发', 'red'] : pct < 41 ? ['买盘偏弱', 'amber'] : ['多空均衡', 'slate'];
+    const [stLabel, stTone] = delta >= 3.0
+      ? ['逆势吸筹', 'green']
+      : delta <= -8.0
+      ? ['异常失血', 'red']
+      : delta <= -3.5
+      ? ['较常态降温', 'amber']
+      : ['贴近常态', 'slate'];
     setBadge(stBadge, stLabel, stTone);
     statusCell.append(stBadge);
 
-    tr.append(symCell, grpCell, priceCell, totCell, buyCell, ratioCell, statusCell);
+    tr.append(symCell, grpCell, priceCell, totCell, buyCell, ratioCell, medCell, deltaCell, statusCell);
     tbody.append(tr);
-  }
+  });
 }
 
 function render() {
