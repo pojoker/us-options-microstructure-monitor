@@ -200,6 +200,33 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(rows["2026-11-23"]["gex_pct15y"], 50.0)
         self.assertEqual(rows["2026-11-24"]["gex_pct15y"], 75.0)
 
+    @patch("data_engine.sources.fetch_text")
+    def test_squawk_archive_404_falls_back_to_historical_api(self, fetch):
+        day = "2026-12-10"
+        hist_payload = json.dumps({
+            "success": True,
+            "data": {
+                "asOfDate": day, "oiSettleDate": "2026-12-09",
+                "netGex": -42_000_000_000.0, "inputsStale": False,
+                "gexFlipPrice": 7250.0, "callWall": 7500.0, "putWall": 6900.0,
+                "contractsAnalyzed": 21500, "levelsAsOf": f"{day}T08:15:00-05:00",
+            },
+        })
+
+        def reply(url):
+            if "raw.githubusercontent.com" in url:
+                raise HTTPError(url, 404, "Not Found", None, None)
+            if f"historical?date={day}" in url:
+                return hist_payload
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        fetch.side_effect = reply
+        with tempfile.TemporaryDirectory() as folder:
+            values, status = PublicSources(Storage(folder)).squawk_gex([day], NOW)
+        self.assertEqual(values[day]["net_gex_b"], -42.0)
+        self.assertEqual(values[day]["source_kind"], "squawkflow_api")
+        self.assertEqual(status["daily.squawk_gex"]["status"], "ok")
+
 
 class ServiceTests(unittest.TestCase):
     def setUp(self):
@@ -324,6 +351,80 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(len(self.storage.history()), 12)
         self.assertEqual(len(self.storage.overrides()), 12)
         self.assertEqual(len(list(self.storage.snapshots.glob("*.json"))), 12)
+
+    def test_holiday_vix_only_date_excluded_from_history(self):
+        holiday = "2026-11-26"
+
+        def daily_with_holiday(start, end):
+            series, report = FakeSources.daily_series(self.source, start, end)
+            series["vix"][0][holiday] = 26.8
+            return series, report
+
+        with patch.object(self.source, "daily_series", side_effect=daily_with_holiday):
+            rows = self.service.sync_history()
+        self.assertNotIn(holiday, [row["date"] for row in rows])
+        self.assertEqual(self.storage.snapshot(holiday), {})
+
+    def test_partial_cboe_falls_back_to_yahoo_and_upgrades_on_official(self):
+        self.now = NOW.replace(hour=22)
+
+        def partial_cboe(url):
+            if "VIX_History.csv" in url:
+                return "DATE,CLOSE\n11/23/2026,26.00\n"
+            if "VVIX_History.csv" in url:
+                return "DATE,VVIX\n11/23/2026,118.00\n11/24/2026,115.00\n"
+            if "VIX3M_History.csv" in url:
+                return "DATE,CLOSE\n11/23/2026,25.00\n11/24/2026,24.50\n"
+            if "VIX9D_History.csv" in url:
+                return "DATE,CLOSE\n11/23/2026,27.00\n11/24/2026,25.50\n"
+            if "SKEW_History.csv" in url:
+                return "DATE,SKEW\n11/23/2026,140.00\n11/24/2026,141.00\n"
+            if "DSPX_History.csv" in url:
+                return "DATE,DSPX\n11/23/2026,42.00\n11/24/2026,41.00\n"
+            if "VIXEQ_History.csv" in url:
+                return "DATE,VIXEQ\n11/23/2026,49.00\n11/24/2026,48.00\n"
+            if "DIX.csv" in url:
+                return (
+                    "date,price,dix,gex\n"
+                    "2026-11-23,7100,.42,1230000000\n"
+                    "2026-11-24,7200,.43,1450000000\n"
+                )
+            raise HTTPError(url, 404, "Not Found", None, None)
+
+        def yahoo_mock(ticker, start, end):
+            if ticker == "^VIX":
+                return {PRIOR: 26.0, TODAY: 24.8}
+            if ticker == "^GSPC":
+                return {PREVIOUS: 7000.0, PRIOR: 7100.0, TODAY: 7200.0}
+            if ticker == "NVDA":
+                return {PRIOR: 170.0, TODAY: 172.5}
+            return {}
+
+        pub = PublicSources(self.storage)
+        with (
+            patch.object(pub, "put_call", side_effect=self.source.put_call),
+            patch.object(pub, "squawk_gex", side_effect=self.source.squawk_gex),
+            patch("data_engine.sources.fetch_text", side_effect=partial_cboe),
+            patch("data_engine.sources.yahoo_history", side_effect=yahoo_mock),
+        ):
+            svc = DashboardService(self.storage, pub, lambda *_: dict(CHAIN), lambda: self.now)
+            rows = svc.sync_history()
+            by_date = {r["date"]: r for r in rows}
+            self.assertEqual(by_date[TODAY]["values"]["vix"], 24.8)
+            self.assertEqual(by_date[TODAY]["provenance"]["vix"]["cadence"], "eod_vendor")
+            self.assertEqual(by_date[TODAY]["values"]["vixVxv"], 24.8 / 24.5)
+
+            def full_cboe(url):
+                if "VIX_History.csv" in url:
+                    return "DATE,CLOSE\n11/23/2026,26.00\n11/24/2026,24.75\n"
+                return partial_cboe(url)
+
+            with patch("data_engine.sources.fetch_text", side_effect=full_cboe):
+                rows = svc.sync_history()
+            by_date = {r["date"]: r for r in rows}
+            self.assertEqual(by_date[TODAY]["values"]["vix"], 24.75)
+            self.assertEqual(by_date[TODAY]["provenance"]["vix"]["cadence"], "eod_official")
+            self.assertEqual(by_date[TODAY]["values"]["vixVxv"], 24.75 / 24.5)
 
 
 if __name__ == "__main__":

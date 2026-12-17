@@ -148,8 +148,11 @@ def build_daily(series, pcr, dates, squawk=None):
         record = empty_record(day)
         record["finalized"] = True
         for key, (rows, meta) in series.items():
-            if key != "squeeze" and day in rows:
+            if key not in ("squeeze", "_fallbacks") and day in rows:
                 put(record, key, rows[day], {**meta, "as_of": day})
+        for key, (fb_rows, fb_meta) in series.get("_fallbacks", ({}, {}))[0].items():
+            if day in fb_rows and observation(record, key)[0] is None:
+                put(record, key, fb_rows[day], {**fb_meta, "as_of": day})
         for name, value in pcr.get(day, {}).items():
             put(record, name, value, provenance("CBOE EOD官方 · Daily Options Market Statistics",
                                                 "eod_official", day, "每日成交量 Put/Call 比", CBOE_PCR.format(day)))
@@ -269,8 +272,11 @@ class DashboardService:
             end = (et.date() - timedelta(days=int(et.hour < 16))).isoformat()
             start = (date.fromisoformat(end) - timedelta(days=max(21, 2 * days))).isoformat()
             series, report = self.sources.daily_series(start, end)
-            anchors = set(series["vix"][0]) | set(series["squeeze"][0])
-            dates = sorted(anchors or series["spx"][0].keys())[-days:]
+            spx_days = set(series["spx"][0])
+            squeeze_days = set(series["squeeze"][0])
+            vix_days = set(series["vix"][0])
+            anchors = squeeze_days | (vix_days & spx_days)
+            dates = sorted(anchors or (vix_days | spx_days))[-days:]
             pcr, pcr_report = self.sources.put_call(dates, now)
             squawk_fn = getattr(self.sources, "squawk_gex", None)
             today_iso = et.date().isoformat()
@@ -395,6 +401,16 @@ class DashboardService:
                 put(record, key, quote["value"], {k: v for k, v in quote.items() if k != "value"})
             for key, (lhs, rhs) in RATIO_INPUTS.items():
                 ratio(record, key, lhs, rhs)
+        elif et.weekday() < 5 and et.time() >= clock_time(16):
+            updated_close = False
+            for key, quote in usable.items():
+                _, current_meta = observation(record, key)
+                if ((current_meta or {}).get("as_of") or "")[:10] < today:
+                    put(record, key, quote["value"], {k: v for k, v in quote.items() if k != "value"})
+                    updated_close = True
+            if updated_close:
+                for key, (lhs, rhs) in RATIO_INPUTS.items():
+                    ratio(record, key, lhs, rhs)
 
         if day == today:
             today_snap = self.storage.snapshot(day)

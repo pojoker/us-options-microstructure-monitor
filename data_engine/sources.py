@@ -205,7 +205,29 @@ class PublicSources:
                 LOG.info("CBOE %s unavailable, trying Yahoo: %s", symbol, exc)
                 return yahoo(key, "^" + symbol)
             meta = provenance(f"CBOE EOD官方 · {symbol}", "eod_official", None, "官方指数收盘", CBOE_CSV.format(symbol))
-            return key, rows, meta, source_status("ok", max(rows))
+            latest_cboe = max(rows)
+            if latest_cboe < end and key != "skew":
+                try:
+                    y_rows = yahoo_history("^" + symbol, latest_cboe, end)
+                    extra = {d: v for d, v in y_rows.items() if d > latest_cboe}
+                except Exception as exc:
+                    LOG.info("Yahoo trailing fallback for ^%s failed: %s", symbol, exc)
+                    extra = {}
+                if extra:
+                    yahoo_meta = provenance(
+                        f"Yahoo Finance ^{symbol} (EOD 暂补)",
+                        "eod_vendor",
+                        None,
+                        "CBOE 官方日线尚未发布时的 Yahoo 收盘暂补，官方发布后自动覆盖",
+                        f"https://finance.yahoo.com/quote/%5E{symbol}/history/",
+                    )
+                    status = source_status(
+                        "partial",
+                        max(extra),
+                        f"CBOE as_of {latest_cboe}; Yahoo fallback for {', '.join(sorted(extra))}",
+                    )
+                    return key, rows, meta, status, (extra, yahoo_meta)
+            return key, rows, meta, source_status("ok", latest_cboe), None
 
         def yahoo(key, ticker):
             try:
@@ -213,27 +235,31 @@ class PublicSources:
                 if not rows:
                     raise ValueError("empty daily close series")
             except Exception as exc:
-                return key, {}, {}, source_status("unavailable", detail=str(exc))
+                return key, {}, {}, source_status("unavailable", detail=str(exc)), None
             meta = provenance(f"Yahoo Finance {ticker}", "eod_vendor", None, "日线收盘（未后复权）",
                               f"https://finance.yahoo.com/quote/{ticker.replace('^', '%5E')}/history/")
             status = "fallback" if key in CBOE_SERIES else "ok"
-            return key, rows, meta, source_status(status, max(rows))
+            return key, rows, meta, source_status(status, max(rows)), None
 
         def squeeze():
             try:
                 rows = squeeze_history(start, end)
             except Exception as exc:
-                return "squeeze", {}, {}, source_status("unavailable", detail=str(exc))
-            return "squeeze", rows, {}, source_status("ok", max(rows))
+                return "squeeze", {}, {}, source_status("unavailable", detail=str(exc)), None
+            return "squeeze", rows, {}, source_status("ok", max(rows)), None
 
         with ThreadPoolExecutor(max_workers=8) as executor:
             tasks = [executor.submit(index, key, *spec) for key, spec in CBOE_SERIES.items()]
             tasks += [executor.submit(yahoo, key, ticker) for key, ticker in PRICE_TICKERS.items()]
             tasks.append(executor.submit(squeeze))
             results = [task.result() for task in tasks]
+        series = {key: (rows, meta) for key, rows, meta, _, _ in results}
+        fallbacks = {key: fb for key, _, _, _, fb in results if fb}
+        if fallbacks:
+            series["_fallbacks"] = (fallbacks, {})
         return (
-            {key: (rows, meta) for key, rows, meta, _ in results},
-            {f"daily.{key}": status for key, _, _, status in results},
+            series,
+            {f"daily.{key}": status for key, _, _, status, _ in results},
         )
 
     def put_call(self, dates, now):
@@ -316,7 +342,14 @@ class PublicSources:
             if not use_archive:
                 api_budget -= 1
             try:
-                payload = json.loads(fetch_text(url))
+                try:
+                    payload = json.loads(fetch_text(url))
+                except HTTPError as exc:
+                    if use_archive and exc.code == 404 and api_budget > 0:
+                        api_budget -= 1
+                        payload = json.loads(fetch_text(SQUAWK_HISTORICAL.format(day)))
+                    else:
+                        raise
                 parsed = parse_squawk_payload(payload, day)
                 entries[day] = {"values": parsed, "status": "ok", "checked_at": now.isoformat()}
             except HTTPError as exc:
