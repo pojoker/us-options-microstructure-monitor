@@ -1,0 +1,211 @@
+{
+  "status": "ok",
+  "cache_timestamps": {
+    "quotes": "2026-12-26T14:07:59.013886+00:00",
+    "chain": null,
+    "history": "2026-12-26T14:08:00.134029+00:00"
+  },
+  "cache_ttl_seconds": {
+    "quotes": 60,
+    "chain": 300,
+    "history": 1800
+  },
+  "history": {
+    "count": 67,
+    "start": "2026-09-22",
+    "end": "2026-12-24",
+    "complete_days": 67
+  },
+  "sources": {
+    "quote.vix": {
+      "status": "ok",
+      "as_of": "2026-12-24T18:15:00+00:00",
+      "detail": null
+    },
+    "quote.vvix": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.vix3m": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.vix9d": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.dspx": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.vixeq": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.nvda": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.spx": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.dp_spy": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:45:00+00:00",
+      "detail": null
+    },
+    "quote.dp_qqq": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.dp_aapl": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.dp_msft": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.dp_amzn": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.dp_meta": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.dp_googl": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "quote.dp_tsla": {
+      "status": "ok",
+      "as_of": "2026-12-24T17:55:00+00:00",
+      "detail": null
+    },
+    "options.^SPX": {
+      "status": "awaiting_session",
+      "as_of": null,
+      "detail": null
+    },
+    "daily.vix": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.vvix": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.vix3m": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.vix9d": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.skew": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.dspx": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.vixeq": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.nvda": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.spx": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.dp_spy": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.dp_qqq": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.dp_aapl": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.dp_msft": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.dp_amzn": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.dp_meta": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.dp_googl": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.dp_tsla": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.squeeze": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": null
+    },
+    "daily.put_call": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": "10/10 dates"
+    },
+    "daily.squawk_gex": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": "10/10 dates"
+    },
+    "daily.finra_darkpool": {
+      "status": "ok",
+      "as_of": "2026-12-24",
+      "detail": "10/10 dates"
+    }
+  }
+}
