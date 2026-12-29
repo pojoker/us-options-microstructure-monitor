@@ -237,7 +237,7 @@ class PublicSources:
                 return yahoo(key, "^" + symbol)
             meta = provenance(f"CBOE EOD官方 · {symbol}", "eod_official", None, "官方指数收盘", CBOE_CSV.format(symbol))
             latest_cboe = max(rows)
-            if latest_cboe < end and key != "skew":
+            if latest_cboe < end:
                 try:
                     y_rows = yahoo_history("^" + symbol, latest_cboe, end)
                     extra = {d: v for d, v in y_rows.items() if d > latest_cboe}
@@ -285,12 +285,19 @@ class PublicSources:
             tasks.append(executor.submit(squeeze))
             results = [task.result() for task in tasks]
         series = {key: (rows, meta) for key, rows, meta, _, _ in results}
+        # Compare against actual trading dates, not a weekend/holiday end date.
+        anchors = set(series["squeeze"][0]) | (set(series["spx"][0]) & set(series["vix"][0]))
+        report = {f"daily.{key}": status for key, _, _, status, _ in results}
+        for key in CBOE_SERIES:
+            if anchors and series[key][0] and max(series[key][0]) < max(anchors):
+                report[f"daily.{key}"] = source_status(
+                    "partial", max(series[key][0]), f"Missing close for {max(anchors)}")
         fallbacks = {key: fb for key, _, _, _, fb in results if fb}
         if fallbacks:
             series["_fallbacks"] = (fallbacks, {})
         return (
             series,
-            {f"daily.{key}": status for key, _, _, status, _ in results},
+            report,
         )
 
     def put_call(self, dates, now):

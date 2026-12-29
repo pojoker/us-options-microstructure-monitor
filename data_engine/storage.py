@@ -75,7 +75,7 @@ class Storage:
                 combined = merge(stored, record)
                 if combined != stored or not (self.snapshots / f"{day}.json").exists():
                     json_write(self.snapshots / f"{day}.json", combined)
-                if combined.get("finalized"):
+                if combined.get("session_closed", combined.get("finalized")):
                     updated[day] = combined
             rows = [updated[day] for day in sorted(updated)]
             if updated != current:

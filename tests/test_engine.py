@@ -92,6 +92,18 @@ class ScoringTests(unittest.TestCase):
             self.assertEqual((compute_stress_index(values), regime["stage"], regime["macroDefense"]), expected)
             self.assertEqual(set(values), set(INDICATORS))
 
+    def test_partial_regime_respects_priority(self):
+        crisis = detect_regime(dict(vix=27, vvix=112))
+        self.assertEqual(crisis["stage"], 3)
+        self.assertIsNone(crisis["macroDefense"])
+        self.assertTrue(detect_regime(dict(dealerGamma=-9, spxGex=-60))["macroDefense"])
+        stable = dict(vix=15, dealerGamma=2, spxGex=26)
+        self.assertIsNone(detect_regime(stable))
+        self.assertEqual(detect_regime(dict(stable, skew=150))["stage"], 1)
+        self.assertEqual(detect_regime(dict(stable, skew=160))["stage"], 2)
+        self.assertIsNone(compute_stress_index(stable))
+        self.assertIsNone(detect_regime(dict(vix=30, spxGex=40)))
+
     def test_missing_and_finra_darkpool_breakdown(self):
         self.assertIsNone(compute_stress_index({}))
         self.assertIsNone(detect_regime(dict(vix=30)))
@@ -388,11 +400,33 @@ class ServiceTests(unittest.TestCase):
         self.assertNotIn(holiday, [row["date"] for row in rows])
         self.assertEqual(self.storage.snapshot(holiday), {})
 
+    def test_live_close_does_not_carry_forward_yesterdays_pcr(self):
+        self.service.sync_history()
+        self.now = NOW.replace(hour=22)
+        self.source.trading_today = True
+        with patch.object(self.source, "put_call", return_value=({}, {})):
+            self.service.sync_history()
+        live = self.service.dashboard()["live"]
+        self.assertIsNone(live["values"]["pcIndex"])
+        self.assertIsNone(live["stress_score"])
+
+    def test_incomplete_session_visible_then_finalized(self):
+        with patch.object(self.source, "put_call", return_value=({}, {})):
+            row = self.service.sync_history()[-1]
+        self.assertTrue(row["session_closed"])
+        self.assertFalse(row["fields_complete"])
+        self.assertFalse(row["finalized"])
+        self.assertIsNone(row["stress_score"])
+        self.assertEqual(self.storage.history()[-1], row)
+        updated = self.service.sync_history()[-1]
+        self.assertTrue(updated["finalized"])
+        self.assertIsNotNone(updated["stress_score"])
+
     def test_partial_cboe_falls_back_to_yahoo_and_upgrades_on_official(self):
         self.now = NOW.replace(hour=22)
 
         def partial_cboe(url):
-            if "VIX_History.csv" in url:
+            if url.endswith("/VIX_History.csv"):
                 return "DATE,CLOSE\n11/23/2026,26.00\n"
             if "VVIX_History.csv" in url:
                 return "DATE,VVIX\n11/23/2026,118.00\n11/24/2026,115.00\n"
@@ -401,7 +435,7 @@ class ServiceTests(unittest.TestCase):
             if "VIX9D_History.csv" in url:
                 return "DATE,CLOSE\n11/23/2026,27.00\n11/24/2026,25.50\n"
             if "SKEW_History.csv" in url:
-                return "DATE,SKEW\n11/23/2026,140.00\n11/24/2026,141.00\n"
+                return "DATE,SKEW\n11/23/2026,140.00\n"
             if "DSPX_History.csv" in url:
                 return "DATE,DSPX\n11/23/2026,42.00\n11/24/2026,41.00\n"
             if "VIXEQ_History.csv" in url:
@@ -415,6 +449,8 @@ class ServiceTests(unittest.TestCase):
             raise HTTPError(url, 404, "Not Found", None, None)
 
         def yahoo_mock(ticker, start, end):
+            if ticker == "^SKEW":
+                return {TODAY: 142.0}
             if ticker == "^VIX":
                 return {PRIOR: 26.0, TODAY: 24.8}
             if ticker == "^GSPC":
@@ -438,14 +474,25 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(by_date[TODAY]["provenance"]["vix"]["cadence"], "eod_vendor")
             self.assertEqual(by_date[TODAY]["values"]["vixVxv"], 24.8 / 24.5)
 
+            self.assertEqual(by_date[TODAY]["values"]["skew"], 142)
+            self.assertEqual(by_date[TODAY]["provenance"]["skew"]["cadence"], "eod_vendor")
+            self.assertTrue(by_date[TODAY]["fields_complete"], by_date[TODAY]["values"])
+            self.assertFalse(by_date[TODAY]["official_complete"])
+            self.assertFalse(by_date[TODAY]["finalized"])
+
             def full_cboe(url):
-                if "VIX_History.csv" in url:
+                if "SKEW_History.csv" in url:
+                    return "DATE,SKEW\n11/23/2026,140.00\n11/24/2026,141.00\n"
+                if url.endswith("/VIX_History.csv"):
                     return "DATE,CLOSE\n11/23/2026,26.00\n11/24/2026,24.75\n"
                 return partial_cboe(url)
 
             with patch("data_engine.sources.fetch_text", side_effect=full_cboe):
                 rows = svc.sync_history()
             by_date = {r["date"]: r for r in rows}
+            self.assertEqual(by_date[TODAY]["values"]["skew"], 141)
+            self.assertTrue(by_date[TODAY]["official_complete"])
+            self.assertTrue(by_date[TODAY]["finalized"])
             self.assertEqual(by_date[TODAY]["values"]["vix"], 24.75)
             self.assertEqual(by_date[TODAY]["provenance"]["vix"]["cadence"], "eod_official")
             self.assertEqual(by_date[TODAY]["values"]["vixVxv"], 24.75 / 24.5)

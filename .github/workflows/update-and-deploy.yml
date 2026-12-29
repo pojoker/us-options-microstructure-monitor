@@ -2,11 +2,12 @@ name: Update Market Data & Deploy Static Hosting
 
 on:
   schedule:
-    # US market hours (Mon-Fri 13:00-22:50 UTC = 08:00-17:50 EST / 09:00-18:50 EDT): every 15 minutes
+    # US market hours (Mon-Fri 13:00-22:45 UTC = 08:00-17:45 EST / 09:00-18:45 EDT): every 15 minutes
     - cron: '*/15 13-22 * * 1-5'
-    # Post-close official CBOE & SqueezeMetrics EOD capture (Tue-Sat 00:17, 02:17, 03:17, 04:17, 05:17, 07:17 UTC)
-    # Off-the-hour minute (:17) reduces GitHub Actions :00/:30 cron queue delays.
-    - cron: '17 0,2,3,4,5,7 * * 2-6'
+    # UTC, Tuesday-Saturday. Retry after Cboe publication and again next morning.
+    - cron: '17 0,6,9 * * 2-6'
+    - cron: '42 2 * * 2-6'
+    - cron: '27 3,4 * * 2-6'
   workflow_dispatch:
 
 permissions:

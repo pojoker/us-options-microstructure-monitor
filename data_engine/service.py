@@ -10,7 +10,7 @@ from .options_bs import NOTE as CHAIN_NOTE
 from .options_bs import fetch_chain
 from .scoring import INDICATORS, assess, clamp
 from .sources import (
-    CBOE_PCR, DARKPOOL_ETFS, DARKPOOL_MAG7, DARKPOOL_TICKERS, ET, FINRA_DOCS,
+    CBOE_PCR, CBOE_SERIES, PCR_REQUIRED, DARKPOOL_ETFS, DARKPOOL_MAG7, DARKPOOL_TICKERS, ET, FINRA_DOCS,
     SQUAWK_DOCS, SQUEEZE_CSV, PublicSources, provenance, source_status,
 )
 from .storage import date_key
@@ -42,7 +42,7 @@ def empty_record(day):
 
 
 def daily_complete(row):
-    return (row.get("finalized")
+    return (row.get("finalized") and row.get("official_complete")
             and all(row["values"].get(key) is not None for key in INDICATORS)
             and all(row["aux"].get(key) is not None for key in (
                 "spx", "dix", "vix9d", "vix3m", "vixeq", "squeezemetrics_gex", "squeezemetrics_dix")))
@@ -225,7 +225,7 @@ def build_daily(series, pcr, dates, squawk=None, finra=None):
     records = []
     for day in dates:
         record = empty_record(day)
-        record["finalized"] = True
+        record["session_closed"] = True
         for key, (rows, meta) in series.items():
             if key not in ("squeeze", "_fallbacks") and not key.startswith("dp_") and day in rows:
                 put(record, key, rows[day], {**meta, "as_of": day})
@@ -280,7 +280,10 @@ def apply_chain(record, chain):
 
 def merge_daily(old, new):
     record = deepcopy(old) if old else empty_record(new["date"])
-    record["finalized"] = bool(record.get("finalized") or new.get("finalized"))
+    # Legacy snapshots used finalized solely to identify a historical session.
+    record["session_closed"] = any(
+        row.get("session_closed", row.get("finalized", False)) for row in (record, new)
+    )
     chain = new["aux"].get("bs_raw")
     stored_chain = record["aux"].get("bs_raw")
     # Clean any legacy bs_chain_live overwrites on core CHAIN_FIELDS so historical rulers stay 100% consistent.
@@ -316,6 +319,14 @@ def merge_daily(old, new):
         ratio(record, key, lhs, rhs)
     record["provenance_summary"] = {key: meta["cadence"] for key, meta in record["provenance"].items()}
     record["has_override"] = False
+    record["fields_complete"] = all(record["values"].get(k) is not None for k in INDICATORS)
+    # Official confirmation covers the Cboe inputs, not vendor-only instruments.
+    record["official_complete"] = record["fields_complete"] and all(
+        value is not None and meta and meta.get("cadence") == "eod_official"
+        and meta.get("as_of") == record["date"]
+        for value, meta in (observation(record, k) for k in CBOE_SERIES.keys() | PCR_REQUIRED)
+    )
+    record["finalized"] = record["session_closed"] and record["official_complete"]
     return assess(record)
 
 
@@ -536,6 +547,13 @@ class DashboardService:
                 chain = today_snap.get("aux", {}).get("bs_raw")
             if chain and datetime.fromisoformat(chain["as_of"]).astimezone(ET).date() == et.date():
                 apply_chain(record, chain)
+        # Once the close is in history, never turn yesterday's missing inputs
+        # into a seemingly complete live score. Keep the intraday overlay intact.
+        if history and day == history[-1]["date"] and (day != today or et.time() >= clock_time(16)):
+            for key in INDICATORS:
+                if history[-1]["values"].get(key) is None:
+                    record["values"][key] = None
+                    record["provenance"][key] = history[-1]["provenance"][key]
         warnings = []
         if not history:
             warnings.append("正在加载日频数据。")

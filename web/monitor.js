@@ -344,14 +344,18 @@ function computeStressIndex(s) {
 
 // 5. 自动判定当前所处四阶段
 function detectRegime(s) {
-  if (!Number.isFinite(s.skew) || STRESS_KEYS.some(key => !Number.isFinite(s[key]))) return null;
-  const macroDefense = (s.pcIndex >= 1.25 && s.pcEquity >= 0.80) || s.dealerGamma <= -8.6;
-
-  // 阶段三：深度负 Gamma 或 VIX 破 26 且伴随期限倒挂/VVIX 飙升
-  if (
-    (s.vix >= 26.0 && (s.vixVxv >= 1.00 || s.vvix >= 110)) ||
-    (s.dealerGamma <= -4.5 && s.spxGex <= -50)
-  ) {
+  // Keep partial-input scenarios consistent with data_engine/scoring.py.
+  const test = (value, predicate) => Number.isFinite(value) ? predicate(value) : null;
+  const every = (...terms) => terms.includes(false) ? false : terms.includes(null) ? null : true;
+  const either = (...terms) => terms.includes(true) ? true : terms.includes(null) ? null : false;
+  const crisis = either(
+    every(test(s.vix, x => x >= 26), either(test(s.vixVxv, x => x >= 1), test(s.vvix, x => x >= 110))),
+    every(test(s.dealerGamma, x => x <= -4.5), test(s.spxGex, x => x <= -50))
+  );
+  if (crisis === null) return null;
+  if (crisis) {
+    const macroDefense = either(every(test(s.pcIndex, x => x >= 1.25), test(s.pcEquity, x => x >= .8)),
+                                test(s.dealerGamma, x => x <= -8.6));
     return {
       stage: 3,
       title: macroDefense
@@ -363,12 +367,10 @@ function detectRegime(s) {
   }
 
   // 阶段一：正 Gamma 稳态、低波、低流量防御
-  if (
-    s.dealerGamma >= 1.5 &&
-    s.spxGex >= 25 &&
-    s.vix < 18.0 &&
-    s.skew < 158
-  ) {
+  const stable = every(test(s.dealerGamma, x => x >= 1.5), test(s.spxGex, x => x >= 25),
+                       test(s.vix, x => x < 18), test(s.skew, x => x < 158));
+  if (stable === null) return null;
+  if (stable) {
     return {
       stage: 1,
       title: '阶段一：缩圈与离散稳态期',
@@ -378,14 +380,11 @@ function detectRegime(s) {
   }
 
   // 阶段四：OPEX 重置与反向 Vanna 修复（倒挂解除、VVIX 回落至 110 下方、暗池 DIX 买盘回暖至 43.5% 上方且 GEX 已从深度负值收敛）
-  if (
-    s.vixVxv < 1.00 &&
-    s.vvix < 110 &&
-    s.skew < 155 &&
-    s.dixPct >= 43.5 &&
-    s.spxGex < 25 &&
-    s.vixeqVix < 2.0
-  ) {
+  const recovery = every(test(s.vixVxv, x => x < 1), test(s.vvix, x => x < 110),
+                         test(s.skew, x => x < 155), test(s.dixPct, x => x >= 43.5),
+                         test(s.spxGex, x => x < 25), test(s.vixeqVix, x => x < 2));
+  if (recovery === null) return null;
+  if (recovery) {
     return {
       stage: 4,
       title: '阶段四：极端出清与反向 Vanna 修复期',
